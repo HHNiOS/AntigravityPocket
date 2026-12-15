@@ -4,6 +4,7 @@ import SwiptermKit
 
 enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
     case gemini
+    case opencode
     case openai
     case deepseek
     case custom
@@ -13,6 +14,7 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
     var displayName: String {
         switch self {
         case .gemini: return "Gemini"
+        case .opencode: return "OpenCode"
         case .openai: return "OpenAI"
         case .deepseek: return "DeepSeek"
         case .custom: return "Custom"
@@ -22,6 +24,7 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
     var defaultBaseURL: String {
         switch self {
         case .gemini: return "https://generativelanguage.googleapis.com/v1beta"
+        case .opencode: return "http://127.0.0.1:4096"
         case .openai: return "https://api.openai.com/v1"
         case .deepseek: return "https://api.deepseek.com/v1"
         case .custom: return "https://openrouter.ai/api/v1"
@@ -32,6 +35,8 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
         switch self {
         case .gemini:
             return ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-4-hydrogen-medium"]
+        case .opencode:
+            return ["opencode/big-pickle", "google/gemini-2.5-pro", "google/gemini-2.5-flash", "anthropic/claude-sonnet-4-5", "openai/gpt-4o"]
         case .openai:
             return ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini", "o4-mini"]
         case .deepseek:
@@ -39,6 +44,10 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
         case .custom:
             return ["gpt-4o-mini", "gpt-4o", "deepseek-chat", "claude-sonnet-4-20250514"]
         }
+    }
+
+    var requiresAPIKey: Bool {
+        self != .opencode
     }
 
     var keychainAccount: String {
@@ -98,6 +107,7 @@ final class AntigravityAgentEngine: ObservableObject {
     @Published var availableModels: [String]
 
     private var historyContents: [[String: Any]] = []
+    private var openCodeSessionID: String?
     private var activeTask: Task<Void, Never>?
     private let sessionsFileURL: URL
     private let defaults = UserDefaults.standard
@@ -220,12 +230,60 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     func fetchAvailableModels() async {
-        guard !apiKey.isEmpty else { return }
+        if selectedProvider.requiresAPIKey && apiKey.isEmpty { return }
         switch selectedProvider {
         case .gemini:
             await fetchGeminiModels()
+        case .opencode:
+            await fetchOpenCodeModels()
         case .openai, .deepseek, .custom:
             await fetchOpenAIModels()
+        }
+    }
+
+    func setupAndStartOpenCode(system: LinuxSystem) async -> String {
+        let cmd = """
+        export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
+        if ! command -v opencode >/dev/null 2>&1; then
+            curl -fsSL https://opencode.ai/install | bash
+        fi
+        export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
+        if ! pgrep -f "opencode serve" >/dev/null 2>&1; then
+            nohup opencode serve --port 4096 --hostname 0.0.0.0 >/tmp/opencode.log 2>&1 &
+            sleep 2
+        fi
+        pgrep -af "opencode serve" || tail -n 10 /tmp/opencode.log
+        """
+        let output = await runInUbuntu(cmd, system: system)
+        system.network.setForwarding(LinuxPort(.tcp, 4096), enabled: true)
+        await fetchOpenCodeModels()
+        return output
+    }
+
+    private func fetchOpenCodeModels() async {
+        let base = Self.normalizedBaseURL(customBaseURL)
+        guard let url = URL(string: "\(base)/provider") else { return }
+        do {
+            let (data, resp) = try await URLSession.shared.data(from: url)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let all = json["all"] as? [[String: Any]] else { return }
+            var found: [String] = []
+            for item in all {
+                guard let pid = item["id"] as? String,
+                      let models = item["models"] as? [String: Any] else { continue }
+                for mid in models.keys.sorted() {
+                    found.append("\(pid)/\(mid)")
+                }
+            }
+            if !found.isEmpty {
+                availableModels = found
+                if !found.contains(selectedModel), let first = found.first {
+                    selectModel(first)
+                }
+            }
+        } catch {
+            // Keep defaults if OpenCode server is not running yet
         }
     }
 
@@ -296,6 +354,7 @@ final class AntigravityAgentEngine: ObservableObject {
 
     func newChat() {
         persistCurrentSession()
+        openCodeSessionID = nil
         let session = AGChatSession(
             id: UUID(),
             title: "New Chat",
@@ -456,7 +515,7 @@ final class AntigravityAgentEngine: ObservableObject {
     ) async {
         let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!clean.isEmpty || !attachedFiles.isEmpty), !isThinking else { return }
-        guard !apiKey.isEmpty else {
+        if selectedProvider.requiresAPIKey && apiKey.isEmpty {
             errorMessage = "Tap the key icon above to set your \(selectedProvider.displayName) API Key."
             return
         }
@@ -488,7 +547,20 @@ final class AntigravityAgentEngine: ObservableObject {
                 persistCurrentSession()
             }
 
-            if selectedProvider == .gemini {
+            if selectedProvider == .opencode {
+                do {
+                    system.network.setForwarding(LinuxPort(.tcp, 4096), enabled: true)
+                    let reply = try await sendViaOpenCode(prompt: enrichedPrompt, system: system)
+                    messages.append(AGChatMessage(role: "assistant", text: reply, tools: ["opencode"]))
+                    completedSuccessfully = true
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    errorMessage = error.localizedDescription
+                    return
+                }
+            } else if selectedProvider == .gemini {
                 historyContents.append(["role": "user", "parts": [["text": enrichedPrompt]]])
                 persistCurrentSession()
 
@@ -854,6 +926,73 @@ final class AntigravityAgentEngine: ObservableObject {
             throw NSError(domain: "GeminiAPI", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid JSON response"])
         }
         return json
+    }
+
+    // MARK: - OpenCode Server Transport
+
+    private func sendViaOpenCode(prompt: String, system: LinuxSystem) async throws -> String {
+        let base = Self.normalizedBaseURL(customBaseURL)
+        if openCodeSessionID == nil {
+            do {
+                openCodeSessionID = try await createOpenCodeSession(base: base)
+            } catch {
+                _ = await setupAndStartOpenCode(system: system)
+                openCodeSessionID = try await createOpenCodeSession(base: base)
+            }
+        }
+        guard let sid = openCodeSessionID,
+              let url = URL(string: "\(base)/session/\(sid)/message") else {
+            throw NSError(domain: "OpenCode", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid OpenCode URL: \(base)"])
+        }
+
+        var payload: [String: Any] = [
+            "parts": [["type": "text", "text": prompt]]
+        ]
+        if let slash = selectedModel.firstIndex(of: "/") {
+            let pid = String(selectedModel[..<slash])
+            let mid = String(selectedModel[selectedModel.index(after: slash)...])
+            if !pid.isEmpty, !mid.isEmpty {
+                payload["model"] = ["providerID": pid, "modelID": mid]
+            }
+        }
+
+        var req = URLRequest(url: url, timeoutInterval: 120)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            let msg = Self.parseAPIError(data: data, statusCode: http.statusCode)
+            throw NSError(domain: "OpenCode", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(domain: "OpenCode", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid OpenCode JSON response"])
+        }
+        let parts = json["parts"] as? [[String: Any]] ?? []
+        let texts = parts.compactMap { part -> String? in
+            guard (part["type"] as? String) == "text" else { return nil }
+            return part["text"] as? String
+        }
+        let joined = texts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? "[Empty OpenCode response]" : joined
+    }
+
+    private func createOpenCodeSession(base: String) async throws -> String {
+        guard let url = URL(string: "\(base)/session") else {
+            throw NSError(domain: "OpenCode", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid OpenCode URL"])
+        }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["title": currentSessionTitle])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, http.statusCode < 400,
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = json["id"] as? String else {
+            throw NSError(domain: "OpenCode", code: -3, userInfo: [NSLocalizedDescriptionKey: "OpenCode server not ready on \(base). Open Key -> OpenCode and tap Install & Start."])
+        }
+        return id
     }
 
     // MARK: - OpenAI / DeepSeek / Custom Transport

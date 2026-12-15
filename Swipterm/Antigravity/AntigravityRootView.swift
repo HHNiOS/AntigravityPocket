@@ -19,6 +19,8 @@ struct AntigravityRootView: View {
                 agent: agent,
                 workspace: workspace,
                 system: services.system,
+                sessionManager: sessionManager,
+                selectedTab: $selectedTab,
                 showSettings: $showSettings,
                 pendingAttachments: $pendingAttachments
             )
@@ -61,6 +63,8 @@ private struct AGAgentView: View {
     @ObservedObject var agent: AntigravityAgentEngine
     @ObservedObject var workspace: AntigravityWorkspace
     let system: LinuxSystem
+    let sessionManager: TerminalSessionManager
+    @Binding var selectedTab: Int
     @Binding var showSettings: Bool
     @Binding var pendingAttachments: [String]
 
@@ -154,8 +158,9 @@ private struct AGAgentView: View {
                             keyDraft = agent.apiKey
                             showKeySheet = true
                         } label: {
-                            Image(systemName: agent.apiKey.isEmpty ? "key" : "key.fill")
-                                .foregroundColor(agent.apiKey.isEmpty ? .orange : .green)
+                            let configured = !agent.selectedProvider.requiresAPIKey || !agent.apiKey.isEmpty
+                            Image(systemName: configured ? "key.fill" : "key")
+                                .foregroundColor(configured ? .green : .orange)
                         }
                     }
                 }
@@ -170,7 +175,21 @@ private struct AGAgentView: View {
                 }
             }
             .sheet(isPresented: $showKeySheet) {
-                AGProviderSettingsSheet(agent: agent, isPresented: $showKeySheet)
+                AGProviderSettingsSheet(
+                    agent: agent,
+                    system: system,
+                    isPresented: $showKeySheet,
+                    onOpenOAuthTerminal: {
+                        showKeySheet = false
+                        agent.saveProviderSettings(provider: .opencode, key: "", baseURL: AGAIProvider.opencode.defaultBaseURL)
+                        let shortcut = TerminalShortcut(
+                            name: "OpenCode OAuth",
+                            command: "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:$PATH\"; command -v opencode >/dev/null 2>&1 || curl -fsSL https://opencode.ai/install | bash; exec opencode auth login"
+                        )
+                        sessionManager.addSession(shortcut: shortcut)
+                        selectedTab = 2
+                    }
+                )
             }
             .sheet(isPresented: $showSessionsSheet) {
                 AGSessionListSheet(agent: agent, isPresented: $showSessionsSheet)
@@ -480,12 +499,16 @@ private struct AGAgentView: View {
 
 private struct AGProviderSettingsSheet: View {
     @ObservedObject var agent: AntigravityAgentEngine
+    let system: LinuxSystem
     @Binding var isPresented: Bool
+    let onOpenOAuthTerminal: () -> Void
 
     @State private var provider: AGAIProvider = .gemini
     @State private var apiKey = ""
     @State private var baseURL = ""
     @State private var customModel = ""
+    @State private var opencodeStatus = ""
+    @State private var isSettingUp = false
 
     var body: some View {
         NavigationStackCompat {
@@ -496,7 +519,7 @@ private struct AGProviderSettingsSheet: View {
                             Text(p.displayName).tag(p)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
                     .onChangeCompat(of: provider) { newProvider in
                         apiKey = agent.apiKey(for: newProvider)
                         baseURL = agent.baseURL(for: newProvider)
@@ -504,10 +527,50 @@ private struct AGProviderSettingsSheet: View {
                     }
                 }
 
-                Section("\(provider.displayName) API Key") {
-                    SecureField(provider == .gemini ? "AIza..." : "sk-...", text: $apiKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                if provider == .opencode {
+                    Section {
+                        Button {
+                            onOpenOAuthTerminal()
+                        } label: {
+                            Label("Sign in with Google (Pro) / OAuth", systemImage: "person.badge.key.fill")
+                                .foregroundColor(.white)
+                        }
+
+                        Button {
+                            guard !isSettingUp else { return }
+                            isSettingUp = true
+                            opencodeStatus = "Installing & starting OpenCode server in Ubuntu..."
+                            Task {
+                                let out = await agent.setupAndStartOpenCode(system: system)
+                                opencodeStatus = out
+                                isSettingUp = false
+                            }
+                        } label: {
+                            HStack {
+                                Label("1-Tap: Install & Start OpenCode Server", systemImage: "play.circle.fill")
+                                Spacer()
+                                if isSettingUp { ProgressView() }
+                            }
+                        }
+                    } header: {
+                        Text("OpenCode (Subscription / OAuth)")
+                    } footer: {
+                        Text("Uses OpenCode running inside Ubuntu ARM64 so you can log in with your Google Pro, ChatGPT Plus, or Claude Pro account without API key fees.")
+                    }
+
+                    if !opencodeStatus.isEmpty {
+                        Section("Status") {
+                            Text(opencodeStatus)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } else {
+                    Section("\(provider.displayName) API Key") {
+                        SecureField(provider == .gemini ? "AIza..." : "sk-...", text: $apiKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
                 }
 
                 if provider != .gemini {
@@ -516,13 +579,15 @@ private struct AGProviderSettingsSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
-                        TextField("Model ID (e.g. gpt-4o-mini)", text: $customModel)
+                        TextField(provider == .opencode ? "Model ID (e.g. google/gemini-2.5-pro)" : "Model ID (e.g. gpt-4o-mini)", text: $customModel)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     } header: {
                         Text("Endpoint & Model")
                     } footer: {
-                        Text("Supports OpenAI-compatible /v1 or full /chat/completions URLs. Leave Model empty to use the provider default or auto-fetched /models.")
+                        Text(provider == .opencode
+                             ? "Default: http://127.0.0.1:4096. Format model as provider/model."
+                             : "Supports OpenAI-compatible /v1 or full /chat/completions URLs.")
                     }
                 }
 
