@@ -170,7 +170,7 @@ private struct AGAgentView: View {
                 }
             }
             .sheet(isPresented: $showKeySheet) {
-                apiKeySheet
+                AGProviderSettingsSheet(agent: agent, isPresented: $showKeySheet)
             }
             .sheet(isPresented: $showSessionsSheet) {
                 AGSessionListSheet(agent: agent, isPresented: $showSessionsSheet)
@@ -380,9 +380,24 @@ private struct AGAgentView: View {
                 }
 
                 Menu {
+                    Menu("Provider: \(agent.selectedProvider.displayName)") {
+                        ForEach(AGAIProvider.allCases) { p in
+                            Button {
+                                agent.switchProvider(p)
+                            } label: {
+                                HStack {
+                                    Text(p.displayName)
+                                    if agent.selectedProvider == p { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+
+                    Divider()
+
                     ForEach(agent.availableModels, id: \.self) { m in
                         Button {
-                            agent.selectedModel = m
+                            agent.selectModel(m)
                         } label: {
                             HStack {
                                 Text(m)
@@ -392,7 +407,7 @@ private struct AGAgentView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(agent.selectedModel)
+                        Text("\(agent.selectedProvider.displayName) · \(agent.selectedModel)")
                             .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
@@ -461,24 +476,75 @@ private struct AGAgentView: View {
         .padding(.vertical, 8)
     }
 
-    private var apiKeySheet: some View {
+}
+
+private struct AGProviderSettingsSheet: View {
+    @ObservedObject var agent: AntigravityAgentEngine
+    @Binding var isPresented: Bool
+
+    @State private var provider: AGAIProvider = .gemini
+    @State private var apiKey = ""
+    @State private var baseURL = ""
+    @State private var customModel = ""
+
+    var body: some View {
         NavigationStackCompat {
             Form {
-                Section("Gemini API Key") {
-                    SecureField("AIza...", text: $keyDraft)
+                Section("AI Provider") {
+                    Picker("Provider", selection: $provider) {
+                        ForEach(AGAIProvider.allCases) { p in
+                            Text(p.displayName).tag(p)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChangeCompat(of: provider) { newProvider in
+                        apiKey = agent.apiKey(for: newProvider)
+                        baseURL = agent.baseURL(for: newProvider)
+                        customModel = ""
+                    }
+                }
+
+                Section("\(provider.displayName) API Key") {
+                    SecureField(provider == .gemini ? "AIza..." : "sk-...", text: $apiKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Button("Save Key") {
-                        agent.saveAPIKey(keyDraft)
-                        showKeySheet = false
+                }
+
+                if provider != .gemini {
+                    Section("Endpoint & Model") {
+                        TextField("Base URL", text: $baseURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        TextField("Optional custom model ID (e.g. deepseek-chat)", text: $customModel)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                }
+
+                Section {
+                    Button("Save & Activate \(provider.displayName)") {
+                        agent.saveProviderSettings(
+                            provider: provider,
+                            key: apiKey,
+                            baseURL: baseURL,
+                            customModel: customModel
+                        )
+                        isPresented = false
                     }
                 }
             }
-            .navigationTitle("API Key")
+            .navigationTitle("API & Provider")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { showKeySheet = false }
+                    Button("Close") { isPresented = false }
                 }
+            }
+            .onAppear {
+                provider = agent.selectedProvider
+                apiKey = agent.apiKey(for: provider)
+                baseURL = agent.baseURL(for: provider)
             }
         }
     }

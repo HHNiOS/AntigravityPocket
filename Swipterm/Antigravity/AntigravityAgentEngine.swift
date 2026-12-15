@@ -2,6 +2,50 @@ import Combine
 import Foundation
 import SwiptermKit
 
+enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
+    case gemini
+    case openai
+    case deepseek
+    case custom
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .gemini: return "Gemini"
+        case .openai: return "OpenAI"
+        case .deepseek: return "DeepSeek"
+        case .custom: return "Custom"
+        }
+    }
+
+    var defaultBaseURL: String {
+        switch self {
+        case .gemini: return "https://generativelanguage.googleapis.com/v1beta"
+        case .openai: return "https://api.openai.com/v1"
+        case .deepseek: return "https://api.deepseek.com/v1"
+        case .custom: return "https://openrouter.ai/api/v1"
+        }
+    }
+
+    var defaultModels: [String] {
+        switch self {
+        case .gemini:
+            return ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-4-hydrogen-medium"]
+        case .openai:
+            return ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini", "o4-mini"]
+        case .deepseek:
+            return ["deepseek-chat", "deepseek-reasoner"]
+        case .custom:
+            return ["openai/gpt-4o-mini"]
+        }
+    }
+
+    var keychainAccount: String {
+        "api_key_\(rawValue)"
+    }
+}
+
 struct AGChatMessage: Identifiable, Codable, Equatable {
     let id: UUID
     let role: String
@@ -33,6 +77,7 @@ struct AGChatSession: Identifiable, Codable, Equatable {
     var createdAt: Date
     var updatedAt: Date
     var model: String
+    var provider: AGAIProvider?
     var messages: [AGChatMessage]
     var historyData: Data
 }
@@ -45,26 +90,59 @@ final class AntigravityAgentEngine: ObservableObject {
     @Published var isThinking = false
     @Published var activeToolName: String?
     @Published var errorMessage: String?
-    @Published var selectedModel: String = "gemini-4-hydrogen-medium"
-    @Published var apiKey: String = AGKeychain.load(account: "gemini_api_key")
-    @Published var availableModels: [String] = [
-        "gemini-4-hydrogen-medium",
-        "gemini-4-neon-medium",
-        "gemini-4-carbon-medium",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash"
-    ]
+
+    @Published var selectedProvider: AGAIProvider
+    @Published var selectedModel: String
+    @Published var apiKey: String
+    @Published var customBaseURL: String
+    @Published var availableModels: [String]
 
     private var historyContents: [[String: Any]] = []
     private var activeTask: Task<Void, Never>?
     private let sessionsFileURL: URL
+    private let defaults = UserDefaults.standard
 
     init() {
+        let savedProvider = AGAIProvider(rawValue: UserDefaults.standard.string(forKey: "ag_selected_provider") ?? "") ?? .gemini
+        self.selectedProvider = savedProvider
+
+        let loadedKey = Self.loadAPIKey(for: savedProvider)
+        self.apiKey = loadedKey
+
+        let savedBase = UserDefaults.standard.string(forKey: "ag_base_url_\(savedProvider.rawValue)") ?? savedProvider.defaultBaseURL
+        self.customBaseURL = savedBase.isEmpty ? savedProvider.defaultBaseURL : savedBase
+
+        let savedModel = UserDefaults.standard.string(forKey: "ag_model_\(savedProvider.rawValue)")
+        self.selectedModel = (savedModel?.isEmpty == false) ? savedModel! : savedProvider.defaultModels.first!
+        self.availableModels = savedProvider.defaultModels
+
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("Antigravity", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.sessionsFileURL = dir.appendingPathComponent("sessions.json")
         loadSessions()
+    }
+
+    private static func loadAPIKey(for provider: AGAIProvider) -> String {
+        let direct = AGKeychain.load(account: provider.keychainAccount)
+        if !direct.isEmpty { return direct }
+        if provider == .gemini {
+            let legacy = AGKeychain.load(account: "gemini_api_key")
+            if !legacy.isEmpty {
+                AGKeychain.save(legacy, account: provider.keychainAccount)
+                return legacy
+            }
+        }
+        return ""
+    }
+
+    func apiKey(for provider: AGAIProvider) -> String {
+        Self.loadAPIKey(for: provider)
+    }
+
+    func baseURL(for provider: AGAIProvider) -> String {
+        let saved = defaults.string(forKey: "ag_base_url_\(provider.rawValue)") ?? provider.defaultBaseURL
+        return saved.isEmpty ? provider.defaultBaseURL : saved
     }
 
     var currentSessionTitle: String {
@@ -74,12 +152,64 @@ final class AntigravityAgentEngine: ObservableObject {
         return "New Chat"
     }
 
-    func saveAPIKey(_ key: String) {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        apiKey = trimmed
+    func switchProvider(_ provider: AGAIProvider) {
+        selectedProvider = provider
+        defaults.set(provider.rawValue, forKey: "ag_selected_provider")
+        apiKey = Self.loadAPIKey(for: provider)
+        customBaseURL = baseURL(for: provider)
+        availableModels = provider.defaultModels
+        let savedModel = defaults.string(forKey: "ag_model_\(provider.rawValue)")
+        selectedModel = (savedModel?.isEmpty == false) ? savedModel! : provider.defaultModels.first!
         errorMessage = nil
-        AGKeychain.save(trimmed, account: "gemini_api_key")
-        Task { await fetchAvailableModels() }
+        if !apiKey.isEmpty {
+            Task { await fetchAvailableModels() }
+        }
+    }
+
+    func selectModel(_ model: String) {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        selectedModel = trimmed
+        defaults.set(trimmed, forKey: "ag_model_\(selectedProvider.rawValue)")
+        if !availableModels.contains(trimmed) {
+            availableModels.insert(trimmed, at: 0)
+        }
+    }
+
+    func saveProviderSettings(
+        provider: AGAIProvider,
+        key: String,
+        baseURL: String,
+        customModel: String? = nil
+    ) {
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+
+        AGKeychain.save(trimmedKey, account: provider.keychainAccount)
+        if provider == .gemini {
+            AGKeychain.save(trimmedKey, account: "gemini_api_key")
+        }
+        let finalBase = trimmedBase.isEmpty ? provider.defaultBaseURL : trimmedBase
+        defaults.set(finalBase, forKey: "ag_base_url_\(provider.rawValue)")
+
+        selectedProvider = provider
+        defaults.set(provider.rawValue, forKey: "ag_selected_provider")
+        apiKey = trimmedKey
+        customBaseURL = finalBase
+        availableModels = provider.defaultModels
+        errorMessage = nil
+
+        if let customModel, !customModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            selectModel(customModel)
+        } else {
+            let savedModel = defaults.string(forKey: "ag_model_\(provider.rawValue)")
+            selectedModel = (savedModel?.isEmpty == false) ? savedModel! : provider.defaultModels.first!
+        }
+
+        if !trimmedKey.isEmpty {
+            Task { await fetchAvailableModels() }
+        }
     }
 
     func cancelCurrentRun() {
@@ -90,8 +220,17 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     func fetchAvailableModels() async {
-        guard !apiKey.isEmpty,
-              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(apiKey)") else {
+        guard !apiKey.isEmpty else { return }
+        switch selectedProvider {
+        case .gemini:
+            await fetchGeminiModels()
+        case .openai, .deepseek, .custom:
+            await fetchOpenAIModels()
+        }
+    }
+
+    private func fetchGeminiModels() async {
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(apiKey)") else {
             return
         }
         do {
@@ -115,11 +254,41 @@ final class AntigravityAgentEngine: ObservableObject {
                 availableModels = fetched
                 if !fetched.contains(selectedModel) {
                     let preferred = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
-                    selectedModel = preferred.first(where: { fetched.contains($0) }) ?? fetched.first!
+                    let chosen = preferred.first(where: { fetched.contains($0) }) ?? fetched.first!
+                    selectModel(chosen)
                 }
             }
         } catch {
             // Keep existing defaults if offline
+        }
+    }
+
+    private func fetchOpenAIModels() async {
+        let base = customBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/models") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let list = json["data"] as? [[String: Any]] else { return }
+
+            let fetched = list.compactMap { $0["id"] as? String }
+                .filter { id in
+                    let lower = id.lowercased()
+                    return !lower.contains("embedding") && !lower.contains("whisper") && !lower.contains("tts") && !lower.contains("dall-e")
+                }
+                .sorted()
+            if !fetched.isEmpty {
+                availableModels = fetched
+                if !fetched.contains(selectedModel) {
+                    selectModel(fetched.first!)
+                }
+            }
+        } catch {
+            // Keep defaults if endpoint doesn't expose /models
         }
     }
 
@@ -133,6 +302,7 @@ final class AntigravityAgentEngine: ObservableObject {
             createdAt: Date(),
             updatedAt: Date(),
             model: selectedModel,
+            provider: selectedProvider,
             messages: [],
             historyData: Data("[]".utf8)
         )
@@ -150,7 +320,12 @@ final class AntigravityAgentEngine: ObservableObject {
         guard let session = sessions.first(where: { $0.id == id }) else { return }
         currentSessionID = session.id
         messages = session.messages
-        selectedModel = session.model
+        if let p = session.provider, p != selectedProvider {
+            switchProvider(p)
+        }
+        if !session.model.isEmpty {
+            selectModel(session.model)
+        }
         errorMessage = nil
         if let decoded = try? JSONSerialization.jsonObject(with: session.historyData) as? [[String: Any]] {
             historyContents = decoded
@@ -165,7 +340,12 @@ final class AntigravityAgentEngine: ObservableObject {
             if let next = sessions.first {
                 currentSessionID = next.id
                 messages = next.messages
-                selectedModel = next.model
+                if let p = next.provider, p != selectedProvider {
+                    switchProvider(p)
+                }
+                if !next.model.isEmpty {
+                    selectModel(next.model)
+                }
                 if let decoded = try? JSONSerialization.jsonObject(with: next.historyData) as? [[String: Any]] {
                     historyContents = decoded
                 } else {
@@ -202,6 +382,7 @@ final class AntigravityAgentEngine: ObservableObject {
                 createdAt: Date(),
                 updatedAt: Date(),
                 model: selectedModel,
+                provider: selectedProvider,
                 messages: [],
                 historyData: Data("[]".utf8)
             )
@@ -220,6 +401,7 @@ final class AntigravityAgentEngine: ObservableObject {
               let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
         sessions[idx].messages = messages
         sessions[idx].model = selectedModel
+        sessions[idx].provider = selectedProvider
         sessions[idx].updatedAt = Date()
         if let encoded = try? JSONSerialization.data(withJSONObject: historyContents) {
             sessions[idx].historyData = encoded
@@ -238,8 +420,11 @@ final class AntigravityAgentEngine: ObservableObject {
         if let first = sessions.first {
             currentSessionID = first.id
             messages = first.messages
+            if let p = first.provider, p != selectedProvider {
+                switchProvider(p)
+            }
             if !first.model.isEmpty {
-                selectedModel = first.model
+                selectModel(first.model)
             }
             if let hist = try? JSONSerialization.jsonObject(with: first.historyData) as? [[String: Any]] {
                 historyContents = hist
@@ -272,7 +457,7 @@ final class AntigravityAgentEngine: ObservableObject {
         let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!clean.isEmpty || !attachedFiles.isEmpty), !isThinking else { return }
         guard !apiKey.isEmpty else {
-            errorMessage = "Tap the key icon above to set your Gemini API Key."
+            errorMessage = "Tap the key icon above to set your \(selectedProvider.displayName) API Key."
             return
         }
 
@@ -282,12 +467,12 @@ final class AntigravityAgentEngine: ObservableObject {
 
         let displayPrompt = clean.isEmpty ? "Analyze attached files." : clean
         ensureActiveSession(firstPrompt: displayPrompt)
+
+        let priorMessages = messages
         messages.append(AGChatMessage(role: "user", text: displayPrompt, tools: [], attachedFiles: attachedFiles))
 
         let savedHistoryCount = historyContents.count
         let enrichedPrompt = buildEnrichedPrompt(displayPrompt, attachedFiles: attachedFiles, workspace: workspace)
-        historyContents.append(["role": "user", "parts": [["text": enrichedPrompt]]])
-        persistCurrentSession()
 
         let task = Task { @MainActor in
             var activeTools: [String] = []
@@ -303,67 +488,152 @@ final class AntigravityAgentEngine: ObservableObject {
                 persistCurrentSession()
             }
 
-            for _ in 0..<12 {
-                if Task.isCancelled { return }
-                do {
-                    let response = try await callGeminiWithRetry(workspace: workspace)
+            if selectedProvider == .gemini {
+                historyContents.append(["role": "user", "parts": [["text": enrichedPrompt]]])
+                persistCurrentSession()
+
+                for _ in 0..<12 {
                     if Task.isCancelled { return }
-
-                    guard let candidates = response["candidates"] as? [[String: Any]],
-                          let content = candidates.first?["content"] as? [String: Any],
-                          let parts = content["parts"] as? [[String: Any]] else {
-                        errorMessage = "Empty response from Gemini API"
-                        return
-                    }
-
-                    historyContents.append(["role": "model", "parts": parts])
-
-                    var functionCalls: [(name: String, args: [String: Any])] = []
-                    var textChunks: [String] = []
-
-                    for part in parts {
-                        if let txt = part["text"] as? String, !txt.isEmpty {
-                            textChunks.append(txt)
-                        }
-                        if let fc = part["functionCall"] as? [String: Any],
-                           let name = fc["name"] as? String {
-                            functionCalls.append((name: name, args: fc["args"] as? [String: Any] ?? [:]))
-                        }
-                    }
-
-                    if functionCalls.isEmpty {
-                        let finalText = textChunks.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                        messages.append(AGChatMessage(role: "assistant", text: finalText, tools: activeTools))
-                        completedSuccessfully = true
-                        return
-                    }
-
-                    var responseParts: [[String: Any]] = []
-                    for call in functionCalls {
+                    do {
+                        let response = try await callGeminiWithRetry(workspace: workspace)
                         if Task.isCancelled { return }
-                        activeTools.append(call.name)
-                        activeToolName = call.name
-                        let result = await executeTool(name: call.name, args: call.args, workspace: workspace, system: system)
-                        responseParts.append([
-                            "functionResponse": [
-                                "name": call.name,
-                                "response": ["result": result]
-                            ]
-                        ])
+
+                        guard let candidates = response["candidates"] as? [[String: Any]],
+                              let content = candidates.first?["content"] as? [String: Any],
+                              let parts = content["parts"] as? [[String: Any]] else {
+                            errorMessage = "Empty response from Gemini API"
+                            return
+                        }
+
+                        historyContents.append(["role": "model", "parts": parts])
+
+                        var functionCalls: [(name: String, args: [String: Any])] = []
+                        var textChunks: [String] = []
+
+                        for part in parts {
+                            if let txt = part["text"] as? String, !txt.isEmpty {
+                                textChunks.append(txt)
+                            }
+                            if let fc = part["functionCall"] as? [String: Any],
+                               let name = fc["name"] as? String {
+                                functionCalls.append((name: name, args: fc["args"] as? [String: Any] ?? [:]))
+                            }
+                        }
+
+                        if functionCalls.isEmpty {
+                            let finalText = textChunks.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                            messages.append(AGChatMessage(role: "assistant", text: finalText, tools: activeTools))
+                            completedSuccessfully = true
+                            return
+                        }
+
+                        var responseParts: [[String: Any]] = []
+                        for call in functionCalls {
+                            if Task.isCancelled { return }
+                            activeTools.append(call.name)
+                            activeToolName = call.name
+                            let result = await executeTool(name: call.name, args: call.args, workspace: workspace, system: system)
+                            responseParts.append([
+                                "functionResponse": [
+                                    "name": call.name,
+                                    "response": ["result": result]
+                                ]
+                            ])
+                        }
+                        historyContents.append(["role": "user", "parts": responseParts])
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        errorMessage = error.localizedDescription
+                        return
                     }
-                    historyContents.append(["role": "user", "parts": responseParts])
-                } catch is CancellationError {
-                    return
-                } catch {
-                    errorMessage = error.localizedDescription
-                    return
                 }
+                errorMessage = "Reached max tool iterations (12)."
+            } else {
+                var openAIMessages: [[String: Any]] = [
+                    ["role": "system", "content": buildSystemPrompt(workspace: workspace)]
+                ]
+                for msg in priorMessages {
+                    let role = msg.role == "assistant" ? "assistant" : "user"
+                    openAIMessages.append(["role": role, "content": msg.text])
+                }
+                openAIMessages.append(["role": "user", "content": enrichedPrompt])
+                persistCurrentSession()
+
+                for _ in 0..<12 {
+                    if Task.isCancelled { return }
+                    do {
+                        let response = try await callOpenAICompatible(messages: openAIMessages)
+                        if Task.isCancelled { return }
+
+                        guard let choices = response["choices"] as? [[String: Any]],
+                              let message = choices.first?["message"] as? [String: Any] else {
+                            errorMessage = "Empty response from \(selectedProvider.displayName) API"
+                            return
+                        }
+
+                        let textContent = (message["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let toolCalls = message["tool_calls"] as? [[String: Any]] ?? []
+
+                        if toolCalls.isEmpty {
+                            messages.append(AGChatMessage(role: "assistant", text: textContent, tools: activeTools))
+                            completedSuccessfully = true
+                            return
+                        }
+
+                        var assistantEntry: [String: Any] = [
+                            "role": "assistant",
+                            "tool_calls": toolCalls
+                        ]
+                        if let content = message["content"] as? String {
+                            assistantEntry["content"] = content
+                        }
+                        if let reasoning = message["reasoning_content"] as? String {
+                            assistantEntry["reasoning_content"] = reasoning
+                        }
+                        openAIMessages.append(assistantEntry)
+
+                        for tc in toolCalls {
+                            if Task.isCancelled { return }
+                            let callID = tc["id"] as? String ?? UUID().uuidString
+                            let fn = tc["function"] as? [String: Any] ?? [:]
+                            let name = fn["name"] as? String ?? ""
+                            let rawArgs = fn["arguments"] as? String ?? "{}"
+                            let args = (try? JSONSerialization.jsonObject(with: Data(rawArgs.utf8)) as? [String: Any]) ?? [:]
+
+                            activeTools.append(name)
+                            activeToolName = name
+                            let result = await executeTool(name: name, args: args, workspace: workspace, system: system)
+                            openAIMessages.append([
+                                "role": "tool",
+                                "tool_call_id": callID,
+                                "content": result
+                            ])
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        errorMessage = error.localizedDescription
+                        return
+                    }
+                }
+                errorMessage = "Reached max tool iterations (12)."
             }
-            errorMessage = "Reached max tool iterations (12)."
         }
 
         activeTask = task
         await task.value
+    }
+
+    private func buildSystemPrompt(workspace: AntigravityWorkspace) -> String {
+        let skillList = workspace.skills.map { "- /\($0.name): \($0.description)" }.joined(separator: "\n")
+        return """
+        You are Antigravity running locally on iOS inside Swipterm (Ubuntu ARM64).
+        \(workspace.rulesContent)
+        Available custom skills in .agent/skills:
+        \(skillList.isEmpty ? "(none)" : skillList)
+        Use list_dir/read_file/write_file/edit_file/search_files/extract_archive for Documents/Workspace, and run_command to execute inside Ubuntu.
+        """
     }
 
     private func buildEnrichedPrompt(
@@ -523,6 +793,8 @@ final class AntigravityAgentEngine: ObservableObject {
         return "\(head)\n\n...[truncated \(text.count - limit) chars]...\n\n\(tail)"
     }
 
+    // MARK: - Gemini Transport
+
     private func callGeminiWithRetry(workspace: AntigravityWorkspace) async throws -> [String: Any] {
         do {
             return try await callGemini(workspace: workspace, model: selectedModel)
@@ -548,7 +820,7 @@ final class AntigravityAgentEngine: ObservableObject {
             for fallback in candidates.prefix(4) {
                 if Task.isCancelled { throw CancellationError() }
                 if let ok = try? await callGemini(workspace: workspace, model: fallback) {
-                    selectedModel = fallback
+                    selectModel(fallback)
                     return ok
                 }
             }
@@ -562,19 +834,10 @@ final class AntigravityAgentEngine: ObservableObject {
             throw NSError(domain: "AntigravityAgent", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid Gemini URL"])
         }
 
-        let skillList = workspace.skills.map { "- /\($0.name): \($0.description)" }.joined(separator: "\n")
-        let systemPrompt = """
-        You are Antigravity running locally on iOS inside Swipterm (Ubuntu ARM64).
-        \(workspace.rulesContent)
-        Available custom skills in .agent/skills:
-        \(skillList.isEmpty ? "(none)" : skillList)
-        Use list_dir/read_file/write_file/edit_file/search_files/extract_archive for Documents/Workspace, and run_command to execute inside Ubuntu.
-        """
-
         let body: [String: Any] = [
-            "systemInstruction": ["parts": [["text": systemPrompt]]],
+            "systemInstruction": ["parts": [["text": buildSystemPrompt(workspace: workspace)]]],
             "contents": historyContents,
-            "tools": [["functionDeclarations": toolDeclarations]]
+            "tools": [["functionDeclarations": geminiToolDeclarations]]
         ]
 
         var req = URLRequest(url: url, timeoutInterval: 60)
@@ -593,18 +856,51 @@ final class AntigravityAgentEngine: ObservableObject {
         return json
     }
 
+    // MARK: - OpenAI / DeepSeek / Custom Transport
+
+    private func callOpenAICompatible(messages: [[String: Any]]) async throws -> [String: Any] {
+        let base = customBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/chat/completions") else {
+            throw NSError(domain: "AntigravityAgent", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid Base URL: \(base)"])
+        }
+
+        let body: [String: Any] = [
+            "model": selectedModel,
+            "messages": messages,
+            "tools": openAIToolDeclarations
+        ]
+
+        var req = URLRequest(url: url, timeoutInterval: 90)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            let msg = Self.parseAPIError(data: data, statusCode: http.statusCode)
+            throw NSError(domain: "OpenAIAPI", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(domain: "OpenAIAPI", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid JSON response"])
+        }
+        return json
+    }
+
     private static func parseAPIError(data: Data, statusCode: Int) -> String {
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let err = json["error"] as? [String: Any],
            let message = err["message"] as? String {
-            let prefix = statusCode == 429 ? "HTTP 429 (Quota/Rate limit — try switching model or waiting): " : "HTTP \(statusCode): "
+            let prefix = statusCode == 429 ? "HTTP 429 (Quota/Rate limit): " : "HTTP \(statusCode): "
             return prefix + message
         }
         let raw = String(data: data, encoding: .utf8) ?? "HTTP \(statusCode)"
         return "HTTP \(statusCode): \(raw)"
     }
 
-    private var toolDeclarations: [[String: Any]] {
+    // MARK: - Tool Schemas
+
+    private var geminiToolDeclarations: [[String: Any]] {
         [
             [
                 "name": "list_dir",
@@ -673,6 +969,101 @@ final class AntigravityAgentEngine: ObservableObject {
                     "type": "OBJECT",
                     "properties": ["command": ["type": "STRING"]],
                     "required": ["command"]
+                ]
+            ]
+        ]
+    }
+
+    private var openAIToolDeclarations: [[String: Any]] {
+        [
+            [
+                "type": "function",
+                "function": [
+                    "name": "list_dir",
+                    "description": "List files and folders inside Documents/Workspace.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": ["path": ["type": "string", "description": "Relative path (empty for root)"]]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "read_file",
+                    "description": "Read a UTF-8 text file inside Documents/Workspace.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": ["path": ["type": "string"]],
+                        "required": ["path"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "write_file",
+                    "description": "Create or overwrite a file inside Documents/Workspace.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "path": ["type": "string"],
+                            "content": ["type": "string"]
+                        ],
+                        "required": ["path", "content"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "edit_file",
+                    "description": "Replace an exact target snippet in a file inside Documents/Workspace.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "path": ["type": "string"],
+                            "target": ["type": "string"],
+                            "replacement": ["type": "string"]
+                        ],
+                        "required": ["path", "target", "replacement"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "search_files",
+                    "description": "Search for a text query across Documents/Workspace.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": ["query": ["type": "string"]],
+                        "required": ["query"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "extract_archive",
+                    "description": "Extract a .zip or .tar archive inside Documents/Workspace.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": ["path": ["type": "string"]],
+                        "required": ["path"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "run_command",
+                    "description": "Execute a shell command inside the running Ubuntu Linux container.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": ["command": ["type": "string"]],
+                        "required": ["command"]
+                    ]
                 ]
             ]
         ]
