@@ -103,12 +103,14 @@ private struct AGAgentView: View {
                     }
 
                     if let err = agent.errorMessage {
-                        HStack(spacing: 8) {
+                        HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.caption)
+                                .padding(.top, 2)
                             Text(err)
                                 .font(.caption)
-                                .lineLimit(3)
+                                .lineLimit(6)
+                                .textSelection(.enabled)
                             Spacer()
                             Button {
                                 agent.errorMessage = nil
@@ -416,25 +418,38 @@ private struct AGAgentView: View {
                     }
                 }
 
-                Button {
-                    let txt = promptText
-                    let files = pendingAttachments
-                    promptText = ""
-                    pendingAttachments = []
-                    showSkillBrowser = false
-                    isPromptFocused = false
-                    Task {
-                        await agent.send(txt, attachedFiles: files, workspace: workspace, system: system)
+                if agent.isThinking {
+                    Button {
+                        agent.cancelCurrentRun()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 30, height: 30)
+                            .background(Color.red.opacity(0.85))
+                            .clipShape(Circle())
                     }
-                } label: {
-                    Image(systemName: agent.isThinking ? "hourglass" : "arrow.up")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(canSend ? .black : Color(white: 0.45))
-                        .frame(width: 30, height: 30)
-                        .background(canSend ? Color.white : Color(white: 0.16))
-                        .clipShape(Circle())
+                } else {
+                    Button {
+                        let txt = promptText
+                        let files = pendingAttachments
+                        promptText = ""
+                        pendingAttachments = []
+                        showSkillBrowser = false
+                        isPromptFocused = false
+                        Task {
+                            await agent.send(txt, attachedFiles: files, workspace: workspace, system: system)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(canSend ? .black : Color(white: 0.45))
+                            .frame(width: 30, height: 30)
+                            .background(canSend ? Color.white : Color(white: 0.16))
+                            .clipShape(Circle())
+                    }
+                    .disabled(!canSend)
                 }
-                .disabled(!canSend)
             }
         }
         .padding(.horizontal, 12)

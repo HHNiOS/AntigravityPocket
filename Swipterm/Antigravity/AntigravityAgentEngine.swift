@@ -56,6 +56,7 @@ final class AntigravityAgentEngine: ObservableObject {
     ]
 
     private var historyContents: [[String: Any]] = []
+    private var activeTask: Task<Void, Never>?
     private let sessionsFileURL: URL
 
     init() {
@@ -76,8 +77,16 @@ final class AntigravityAgentEngine: ObservableObject {
     func saveAPIKey(_ key: String) {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         apiKey = trimmed
+        errorMessage = nil
         AGKeychain.save(trimmed, account: "gemini_api_key")
         Task { await fetchAvailableModels() }
+    }
+
+    func cancelCurrentRun() {
+        activeTask?.cancel()
+        activeTask = nil
+        isThinking = false
+        activeToolName = nil
     }
 
     func fetchAvailableModels() async {
@@ -264,72 +273,91 @@ final class AntigravityAgentEngine: ObservableObject {
         errorMessage = nil
         isThinking = true
         activeToolName = nil
-        defer {
-            isThinking = false
-            activeToolName = nil
-            persistCurrentSession()
-        }
 
         let displayPrompt = clean.isEmpty ? "Analyze attached files." : clean
         ensureActiveSession(firstPrompt: displayPrompt)
-
         messages.append(AGChatMessage(role: "user", text: displayPrompt, tools: [], attachedFiles: attachedFiles))
 
+        let savedHistoryCount = historyContents.count
         let enrichedPrompt = buildEnrichedPrompt(displayPrompt, attachedFiles: attachedFiles, workspace: workspace)
         historyContents.append(["role": "user", "parts": [["text": enrichedPrompt]]])
         persistCurrentSession()
 
-        var activeTools: [String] = []
+        let task = Task { @MainActor in
+            var activeTools: [String] = []
+            var completedSuccessfully = false
 
-        for _ in 0..<12 {
-            do {
-                let response = try await callGemini(workspace: workspace)
-                guard let candidates = response["candidates"] as? [[String: Any]],
-                      let content = candidates.first?["content"] as? [String: Any],
-                      let parts = content["parts"] as? [[String: Any]] else {
-                    errorMessage = "Empty response from Gemini API"
-                    return
+            defer {
+                if !completedSuccessfully {
+                    historyContents = Array(historyContents.prefix(savedHistoryCount))
                 }
-
-                historyContents.append(["role": "model", "parts": parts])
-
-                var functionCalls: [(name: String, args: [String: Any])] = []
-                var textChunks: [String] = []
-
-                for part in parts {
-                    if let txt = part["text"] as? String, !txt.isEmpty {
-                        textChunks.append(txt)
-                    }
-                    if let fc = part["functionCall"] as? [String: Any],
-                       let name = fc["name"] as? String {
-                        functionCalls.append((name: name, args: fc["args"] as? [String: Any] ?? [:]))
-                    }
-                }
-
-                if functionCalls.isEmpty {
-                    let finalText = textChunks.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                    messages.append(AGChatMessage(role: "assistant", text: finalText, tools: activeTools))
-                    return
-                }
-
-                var responseParts: [[String: Any]] = []
-                for call in functionCalls {
-                    activeTools.append(call.name)
-                    activeToolName = call.name
-                    let result = await executeTool(name: call.name, args: call.args, workspace: workspace, system: system)
-                    responseParts.append([
-                        "functionResponse": [
-                            "name": call.name,
-                            "response": ["result": result]
-                        ]
-                    ])
-                }
-                historyContents.append(["role": "user", "parts": responseParts])
-            } catch {
-                errorMessage = error.localizedDescription
-                return
+                isThinking = false
+                activeToolName = nil
+                activeTask = nil
+                persistCurrentSession()
             }
+
+            for _ in 0..<12 {
+                if Task.isCancelled { return }
+                do {
+                    let response = try await callGeminiWithRetry(workspace: workspace)
+                    if Task.isCancelled { return }
+
+                    guard let candidates = response["candidates"] as? [[String: Any]],
+                          let content = candidates.first?["content"] as? [String: Any],
+                          let parts = content["parts"] as? [[String: Any]] else {
+                        errorMessage = "Empty response from Gemini API"
+                        return
+                    }
+
+                    historyContents.append(["role": "model", "parts": parts])
+
+                    var functionCalls: [(name: String, args: [String: Any])] = []
+                    var textChunks: [String] = []
+
+                    for part in parts {
+                        if let txt = part["text"] as? String, !txt.isEmpty {
+                            textChunks.append(txt)
+                        }
+                        if let fc = part["functionCall"] as? [String: Any],
+                           let name = fc["name"] as? String {
+                            functionCalls.append((name: name, args: fc["args"] as? [String: Any] ?? [:]))
+                        }
+                    }
+
+                    if functionCalls.isEmpty {
+                        let finalText = textChunks.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                        messages.append(AGChatMessage(role: "assistant", text: finalText, tools: activeTools))
+                        completedSuccessfully = true
+                        return
+                    }
+
+                    var responseParts: [[String: Any]] = []
+                    for call in functionCalls {
+                        if Task.isCancelled { return }
+                        activeTools.append(call.name)
+                        activeToolName = call.name
+                        let result = await executeTool(name: call.name, args: call.args, workspace: workspace, system: system)
+                        responseParts.append([
+                            "functionResponse": [
+                                "name": call.name,
+                                "response": ["result": result]
+                            ]
+                        ])
+                    }
+                    historyContents.append(["role": "user", "parts": responseParts])
+                } catch is CancellationError {
+                    return
+                } catch {
+                    errorMessage = error.localizedDescription
+                    return
+                }
+            }
+            errorMessage = "Reached max tool iterations (12)."
         }
+
+        activeTask = task
+        await task.value
     }
 
     private func buildEnrichedPrompt(
@@ -445,11 +473,31 @@ final class AntigravityAgentEngine: ObservableObject {
                 }
                 return String(data: collected, encoding: .utf8) ?? ""
             }
-            let termination = await process.termination
+            let timeoutTask = Task {
+                try? await Task.sleep(nanoseconds: 90_000_000_000)
+                guard !Task.isCancelled else { return }
+                try? process.send(.kill)
+                terminal.close()
+            }
+            let termination = await withTaskCancellationHandler {
+                await process.termination
+            } onCancel: {
+                try? process.send(.kill)
+                terminal.close()
+            }
+            let timedOut = timeoutTask.isCancelled == false && {
+                if case let .signaled(sig) = termination, sig.rawValue == 9 { return true }
+                return false
+            }()
+            timeoutTask.cancel()
             terminal.close()
-            let output = await reader.value
+            let rawOutput = await reader.value
+            let output = Self.clipToolOutput(rawOutput, limit: 12_000)
             if !output.isEmpty {
-                return output
+                return timedOut ? output + "\n[Timed out after 90s]" : output
+            }
+            if timedOut {
+                return "[Command timed out after 90s with no output]"
             }
             switch termination {
             case let .exited(code):
@@ -460,6 +508,28 @@ final class AntigravityAgentEngine: ObservableObject {
         } catch {
             return "[Exec Error] \(error.localizedDescription)"
         }
+    }
+
+    private static func clipToolOutput(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        let head = text.prefix(limit / 3)
+        let tail = text.suffix((limit * 2) / 3)
+        return "\(head)\n\n...[truncated \(text.count - limit) chars]...\n\n\(tail)"
+    }
+
+    private func callGeminiWithRetry(workspace: AntigravityWorkspace) async throws -> [String: Any] {
+        var lastError: Error?
+        for attempt in 0..<2 {
+            do {
+                return try await callGemini(workspace: workspace)
+            } catch let err as NSError where err.code == 429 && attempt == 0 {
+                lastError = err
+                try await Task.sleep(nanoseconds: 2_500_000_000)
+            } catch {
+                throw error
+            }
+        }
+        throw lastError ?? NSError(domain: "GeminiAPI", code: 429, userInfo: [NSLocalizedDescriptionKey: "HTTP 429: Rate limit exceeded"])
     }
 
     private func callGemini(workspace: AntigravityWorkspace) async throws -> [String: Any] {
@@ -490,13 +560,24 @@ final class AntigravityAgentEngine: ObservableObject {
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
-            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            let msg = Self.parseAPIError(data: data, statusCode: http.statusCode)
             throw NSError(domain: "GeminiAPI", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NSError(domain: "GeminiAPI", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid JSON response"])
         }
         return json
+    }
+
+    private static func parseAPIError(data: Data, statusCode: Int) -> String {
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let err = json["error"] as? [String: Any],
+           let message = err["message"] as? String {
+            let prefix = statusCode == 429 ? "HTTP 429 (Quota/Rate limit — try switching model or waiting): " : "HTTP \(statusCode): "
+            return prefix + message
+        }
+        let raw = String(data: data, encoding: .utf8) ?? "HTTP \(statusCode)"
+        return "HTTP \(statusCode): \(raw)"
     }
 
     private var toolDeclarations: [[String: Any]] {
