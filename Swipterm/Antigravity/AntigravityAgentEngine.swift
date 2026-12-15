@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiptermKit
 
@@ -179,14 +180,14 @@ final class AntigravityAgentEngine: ObservableObject {
             return "[Ubuntu VM is not running yet. Switch to the Terminal tab to wait for boot.]"
         }
         do {
-            let terminal = LinuxTerminal(columns: 100, rows: 30)
+            let terminal = try runtime.makeTerminal(size: LinuxTerminal.Size(columns: 100, rows: 30))
             let cfg = LinuxProcess.Configuration(
                 executablePath: "/bin/bash",
                 arguments: ["-lc", command],
                 environment: [
-                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    "TERM=xterm-256color",
-                    "HOME=/root"
+                    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    "TERM": "xterm-256color",
+                    "HOME": "/root"
                 ],
                 workingDirectory: "/root",
                 standardInput: .null,
@@ -194,18 +195,25 @@ final class AntigravityAgentEngine: ObservableObject {
                 standardError: .terminal(terminal)
             )
             let process = try await runtime.spawn(cfg)
-            var output = ""
-            let reader = Task {
-                for await chunk in terminal.outputStream {
-                    if let s = String(data: chunk, encoding: .utf8) {
-                        output += s
-                    }
+            let reader = Task.detached {
+                var collected = Data()
+                while let data = await terminal.read() {
+                    collected.append(data)
                 }
+                return String(data: collected, encoding: .utf8) ?? ""
             }
-            let status = try await process.waitUntilExit()
+            let termination = await process.termination
             terminal.close()
-            _ = await reader.value
-            return output.isEmpty ? "[Exited \(status)]" : output
+            let output = await reader.value
+            if !output.isEmpty {
+                return output
+            }
+            switch termination {
+            case let .exited(code):
+                return "[Exited \(code)]"
+            case let .signaled(signal):
+                return "[Signaled \(signal.rawValue)]"
+            }
         } catch {
             return "[Exec Error] \(error.localizedDescription)"
         }

@@ -351,7 +351,7 @@ private struct AGFilesView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
+            .modifier(HideScrollContentBackgroundModifier())
             .background(Color(red: 0.03, green: 0.03, blue: 0.04))
             .navigationTitle("Workspace")
             .toolbar {
@@ -393,6 +393,16 @@ private struct AGFilesView: View {
                 }
                 Button("Cancel", role: .cancel) { newFileName = "" }
             }
+        }
+    }
+}
+
+private struct HideScrollContentBackgroundModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.scrollContentBackground(.hidden)
+        } else {
+            content
         }
     }
 }
