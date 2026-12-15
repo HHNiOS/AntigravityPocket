@@ -110,9 +110,14 @@ final class AntigravityAgentEngine: ObservableObject {
     @Published var apiKey: String
     @Published var customBaseURL: String
     @Published var availableModels: [String]
+    @Published var agyAuthURL: URL?
+    @Published var agyAuthStatus: String = ""
+    @Published var isAgyAuthRunning = false
 
     private var historyContents: [[String: Any]] = []
     private var openCodeSessionID: String?
+    private var agyAuthTerminal: LinuxTerminal?
+    private var agyAuthTask: Task<Void, Never>?
     private var activeTask: Task<Void, Never>?
     private let sessionsFileURL: URL
     private let defaults = UserDefaults.standard
@@ -258,6 +263,92 @@ final class AntigravityAgentEngine: ObservableObject {
         which agy && agy --version
         """
         return await runInUbuntu(cmd, system: system)
+    }
+
+    func startAgyInAppLogin(system: LinuxSystem) {
+        cancelAgyLogin()
+        guard system.state == .running else {
+            agyAuthStatus = "Ubuntu VM is not running yet."
+            return
+        }
+        isAgyAuthRunning = true
+        agyAuthURL = nil
+        agyAuthStatus = "Starting agy login..."
+
+        agyAuthTask = Task { @MainActor in
+            do {
+                let cmd = """
+                export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
+                if ! command -v agy >/dev/null 2>&1; then
+                    curl -fsSL https://antigravity.google/cli/install.sh | bash
+                fi
+                export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
+                exec agy
+                """
+                let handle = try await system.openSession(columns: 120, rows: 30, command: cmd)
+                let terminal = handle.terminal
+                let process = handle.process
+                self.agyAuthTerminal = terminal
+
+                let reader = Task.detached { [weak self] in
+                    var buffer = ""
+                    while let data = await terminal.read() {
+                        guard let chunk = String(data: data, encoding: .utf8) else { continue }
+                        buffer += Self.stripANSI(chunk)
+                        if buffer.count > 16000 {
+                            buffer = String(buffer.suffix(8000))
+                        }
+                        if let range = buffer.range(
+                            of: "https://accounts\\.google\\.com/o/oauth2/auth[^\\s\\r\\n]+",
+                            options: .regularExpression
+                        ) {
+                            let urlString = String(buffer[range])
+                            if let url = URL(string: urlString) {
+                                await MainActor.run {
+                                    if self?.agyAuthURL == nil {
+                                        self?.agyAuthURL = url
+                                        self?.agyAuthStatus = "Tap 'Open Google Login', copy the code, and paste it below."
+                                    }
+                                }
+                            }
+                        }
+                        if buffer.contains("Antigravity CLI") && buffer.contains("@") && buffer.contains(">") {
+                            await MainActor.run {
+                                self?.agyAuthStatus = "Signed in! You can save and start chatting."
+                                self?.isAgyAuthRunning = false
+                            }
+                            try? process.send(.kill)
+                            terminal.close()
+                            break
+                        }
+                    }
+                }
+                _ = await process.termination
+                terminal.close()
+                await reader.value
+            } catch {
+                self.agyAuthStatus = "Login error: \(error.localizedDescription)"
+            }
+            self.agyAuthTerminal = nil
+            self.isAgyAuthRunning = false
+        }
+    }
+
+    func submitAgyAuthCode(_ code: String) {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let terminal = agyAuthTerminal else { return }
+        agyAuthStatus = "Verifying authorization code..."
+        Task.detached {
+            await terminal.write(Data((trimmed + "\r").utf8))
+        }
+    }
+
+    func cancelAgyLogin() {
+        agyAuthTask?.cancel()
+        agyAuthTask = nil
+        agyAuthTerminal?.close()
+        agyAuthTerminal = nil
+        isAgyAuthRunning = false
     }
 
     func setupAndStartOpenCode(system: LinuxSystem) async -> String {
@@ -998,7 +1089,7 @@ final class AntigravityAgentEngine: ObservableObject {
         return cleaned
     }
 
-    private static func stripANSI(_ text: String) -> String {
+    private nonisolated static func stripANSI(_ text: String) -> String {
         text.replacingOccurrences(
             of: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]",
             with: "",

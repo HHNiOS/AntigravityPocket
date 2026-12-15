@@ -518,6 +518,7 @@ private struct AGProviderSettingsSheet: View {
     @State private var apiKey = ""
     @State private var baseURL = ""
     @State private var customModel = ""
+    @State private var authCodeInput = ""
     @State private var cliStatus = ""
     @State private var isSettingUp = false
 
@@ -542,10 +543,35 @@ private struct AGProviderSettingsSheet: View {
                 if provider == .antigravityCLI {
                     Section {
                         Button {
-                            onOpenAgyLogin()
+                            authCodeInput = ""
+                            agent.startAgyInAppLogin(system: system)
                         } label: {
-                            Label("Sign in with Google (Pro)", systemImage: "person.badge.key.fill")
-                                .foregroundColor(.white)
+                            HStack {
+                                Label("Sign in with Google (Pro)", systemImage: "person.badge.key.fill")
+                                    .foregroundColor(.white)
+                                Spacer()
+                                if agent.isAgyAuthRunning { ProgressView() }
+                            }
+                        }
+
+                        if let authURL = agent.agyAuthURL {
+                            Button {
+                                UIApplication.shared.open(authURL)
+                            } label: {
+                                Label("Open Google Login in Safari", systemImage: "safari.fill")
+                                    .foregroundColor(.blue)
+                            }
+
+                            HStack(spacing: 8) {
+                                TextField("Paste authorization code here...", text: $authCodeInput)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                Button("Submit") {
+                                    agent.submitAgyAuthCode(authCodeInput)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(authCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
                         }
 
                         Button {
@@ -564,15 +590,23 @@ private struct AGProviderSettingsSheet: View {
                                 if isSettingUp { ProgressView() }
                             }
                         }
+
+                        Button {
+                            onOpenAgyLogin()
+                        } label: {
+                            Label("Open in Terminal (Manual)", systemImage: "terminal")
+                                .foregroundColor(.secondary)
+                        }
                     } header: {
                         Text("Antigravity CLI (Google Pro)")
                     } footer: {
-                        Text("Installs official Antigravity CLI (agy) inside Ubuntu ARM64 and opens login in Terminal using your Google AI Pro account.")
+                        Text("Tap Sign in, tap Open Google Login in Safari, copy the code from Google, and paste it right here — no Terminal commands needed.")
                     }
 
-                    if !cliStatus.isEmpty {
+                    let combinedStatus = !agent.agyAuthStatus.isEmpty ? agent.agyAuthStatus : cliStatus
+                    if !combinedStatus.isEmpty {
                         Section("Status") {
-                            Text(cliStatus)
+                            Text(combinedStatus)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundColor(.secondary)
                         }
@@ -664,6 +698,9 @@ private struct AGProviderSettingsSheet: View {
                 provider = agent.selectedProvider
                 apiKey = agent.apiKey(for: provider)
                 baseURL = agent.baseURL(for: provider)
+            }
+            .onDisappear {
+                agent.cancelAgyLogin()
             }
         }
     }
