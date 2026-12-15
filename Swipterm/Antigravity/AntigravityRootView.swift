@@ -31,6 +31,8 @@ struct AntigravityRootView: View {
 
             AGFilesView(
                 workspace: workspace,
+                system: services.system,
+                agent: agent,
                 onAttachToAgent: { relPath in
                     if !pendingAttachments.contains(relPath) {
                         pendingAttachments.append(relPath)
@@ -1150,11 +1152,23 @@ private struct AGWorkspacePickerSheet: View {
     }
 }
 
-// MARK: - Workspace Files Tab
+// MARK: - Files Tab (Ubuntu + Workspace)
+
+private enum AGFileMode: String, CaseIterable {
+    case ubuntu = "Ubuntu"
+    case workspace = "Workspace"
+}
 
 private struct AGFilesView: View {
     @ObservedObject var workspace: AntigravityWorkspace
+    let system: LinuxSystem
+    @ObservedObject var agent: AntigravityAgentEngine
     let onAttachToAgent: (String) -> Void
+
+    @State private var mode: AGFileMode = .ubuntu
+    @State private var ubuntuPath: String = ""
+    @State private var ubuntuFiles: [AGWorkspaceFile] = []
+    @State private var isLoadingUbuntu = false
 
     @State private var selectedFile: AGWorkspaceFile?
     @State private var fileContent = ""
@@ -1165,96 +1179,160 @@ private struct AGFilesView: View {
     @State private var showImporter = false
     @State private var alertMessage: String?
 
+    private var displayedFiles: [AGWorkspaceFile] {
+        mode == .ubuntu ? ubuntuFiles : workspace.files
+    }
+
     var body: some View {
         NavigationStackCompat {
-            List {
-                if !workspace.currentRelativePath.isEmpty {
-                    Button(".. (\(workspace.currentRelativePath))") {
-                        workspace.currentRelativePath = (workspace.currentRelativePath as NSString).deletingLastPathComponent
-                        workspace.refresh()
+            VStack(spacing: 0) {
+                Picker("Location", selection: $mode) {
+                    ForEach(AGFileMode.allCases, id: \.self) { m in
+                        Text(m.rawValue).tag(m)
                     }
-                    .font(.system(size: 13.5, design: .monospaced))
-                    .foregroundColor(Color(white: 0.78))
-                    .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color(red: 0.03, green: 0.03, blue: 0.04))
 
-                if workspace.files.isEmpty {
-                    Text("Workspace is empty. Import files or tap + to create one.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                List {
+                    if mode == .ubuntu {
+                        if !ubuntuPath.isEmpty && ubuntuPath != "/" {
+                            Button(".. (\(ubuntuPath))") {
+                                let parent = (ubuntuPath as NSString).deletingLastPathComponent
+                                loadUbuntuDir(parent.isEmpty ? "/" : parent)
+                            }
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .foregroundColor(Color(white: 0.78))
+                            .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
+                        }
+                    } else if !workspace.currentRelativePath.isEmpty {
+                        Button(".. (\(workspace.currentRelativePath))") {
+                            workspace.currentRelativePath = (workspace.currentRelativePath as NSString).deletingLastPathComponent
+                            workspace.refresh()
+                        }
+                        .font(.system(size: 13.5, design: .monospaced))
+                        .foregroundColor(Color(white: 0.78))
                         .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
-                }
+                    }
 
-                ForEach(workspace.files) { item in
-                    Button {
-                        handleTap(item)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: iconName(for: item))
-                                .foregroundColor(item.isDirectory ? Color(white: 0.85) : (item.isArchive ? .orange : .secondary))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.name)
-                                    .font(.system(size: 14, design: .monospaced))
-                                    .foregroundColor(.white)
-                                if !item.isDirectory {
-                                    Text(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
-                                        .font(.caption2)
-                                        .foregroundColor(.secondary)
+                    if isLoadingUbuntu && mode == .ubuntu {
+                        HStack(spacing: 8) {
+                            ProgressView().tint(.white)
+                            Text("Loading Ubuntu directory...")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
+                    } else if displayedFiles.isEmpty {
+                        Text(mode == .ubuntu
+                             ? (system.state == .running ? "Folder is empty." : "Ubuntu VM is booting... Pull or tap Refresh.")
+                             : "Workspace is empty. Import files or tap + to create one.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
+                    }
+
+                    ForEach(displayedFiles) { item in
+                        Button {
+                            handleTap(item)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: iconName(for: item))
+                                    .foregroundColor(item.isDirectory ? Color(white: 0.85) : (item.isArchive ? .orange : .secondary))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name)
+                                        .font(.system(size: 14, design: .monospaced))
+                                        .foregroundColor(.white)
+                                    if !item.isDirectory {
+                                        Text(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if item.isArchive {
+                                    Text("UNZIP")
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.orange)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .background(Color.orange.opacity(0.15))
+                                        .cornerRadius(5)
                                 }
                             }
-                            Spacer()
+                        }
+                        .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
+                        .contextMenu {
+                            if !item.isDirectory {
+                                Button {
+                                    onAttachToAgent(item.relativePath)
+                                } label: {
+                                    Label("Attach to Agent Prompt", systemImage: "paperclip")
+                                }
+                            }
                             if item.isArchive {
-                                Text("UNZIP")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundColor(.orange)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 3)
-                                    .background(Color.orange.opacity(0.15))
-                                    .cornerRadius(5)
+                                Button {
+                                    extract(item)
+                                } label: {
+                                    Label("Extract Archive", systemImage: "archivebox")
+                                }
                             }
-                        }
-                    }
-                    .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
-                    .contextMenu {
-                        if !item.isDirectory {
-                            Button {
-                                onAttachToAgent(item.relativePath)
+                            Button(role: .destructive) {
+                                deleteItem(item)
                             } label: {
-                                Label("Attach to Agent Prompt", systemImage: "paperclip")
+                                Label("Delete", systemImage: "trash")
                             }
                         }
-                        if item.isArchive {
-                            Button {
-                                extract(item)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                deleteItem(item)
                             } label: {
-                                Label("Extract Archive", systemImage: "archivebox")
+                                Label("Delete", systemImage: "trash")
                             }
-                        }
-                        Button(role: .destructive) {
-                            try? workspace.deleteItem(item.relativePath)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            try? workspace.deleteItem(item.relativePath)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
                         }
                     }
                 }
+                .listStyle(.insetGrouped)
+                .modifier(HideScrollContentBackgroundModifier())
+                .background(Color(red: 0.03, green: 0.03, blue: 0.04))
             }
-            .listStyle(.insetGrouped)
-            .modifier(HideScrollContentBackgroundModifier())
             .background(Color(red: 0.03, green: 0.03, blue: 0.04))
-            .navigationTitle("Workspace")
+            .navigationTitle(mode == .ubuntu ? (ubuntuPath.isEmpty ? "Ubuntu" : (ubuntuPath as NSString).lastPathComponent) : "Workspace")
+            .navigationBarTitleDisplayMode(.inline)
+            .task {
+                if mode == .ubuntu && ubuntuFiles.isEmpty {
+                    loadUbuntuDir(ubuntuPath)
+                }
+            }
+            .onChangeCompat(of: mode) { newMode in
+                if newMode == .ubuntu && ubuntuFiles.isEmpty {
+                    loadUbuntuDir(ubuntuPath)
+                } else if newMode == .workspace {
+                    workspace.refresh()
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showImporter = true
-                    } label: {
-                        Image(systemName: "square.and.arrow.down")
+                    HStack(spacing: 12) {
+                        Button {
+                            showImporter = true
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                        }
+                        if mode == .ubuntu {
+                            Menu {
+                                Button("Home (~)") { loadUbuntuDir("") }
+                                Button("Root (/)") { loadUbuntuDir("/") }
+                                Button("/root") { loadUbuntuDir("/root") }
+                                Button("/tmp") { loadUbuntuDir("/tmp") }
+                                Divider()
+                                Button("Refresh") { loadUbuntuDir(ubuntuPath) }
+                            } label: {
+                                Image(systemName: "arrow.clockwise.circle")
+                            }
+                        }
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1273,23 +1351,7 @@ private struct AGFilesView: View {
                 allowedContentTypes: [.item],
                 allowsMultipleSelection: true
             ) { result in
-                switch result {
-                case let .success(urls):
-                    var imported: [String] = []
-                    for url in urls {
-                        do {
-                            let rel = try workspace.importExternalURL(url, into: workspace.currentRelativePath)
-                            imported.append((rel as NSString).lastPathComponent)
-                        } catch {
-                            alertMessage = error.localizedDescription
-                        }
-                    }
-                    if !imported.isEmpty {
-                        alertMessage = "Imported: \(imported.joined(separator: ", "))"
-                    }
-                case let .failure(err):
-                    alertMessage = err.localizedDescription
-                }
+                handleImport(result)
             }
             .sheet(item: $selectedFile) { file in
                 NavigationStackCompat {
@@ -1304,8 +1366,7 @@ private struct AGFilesView: View {
                             }
                             ToolbarItem(placement: .confirmationAction) {
                                 Button("Save") {
-                                    try? workspace.writeFile(file.relativePath, content: fileContent)
-                                    selectedFile = nil
+                                    saveEditedFile(file)
                                 }
                             }
                         }
@@ -1315,11 +1376,7 @@ private struct AGFilesView: View {
                 TextField("main.py", text: $newFileName)
                     .textInputAutocapitalization(.never)
                 Button("Create") {
-                    let path = workspace.currentRelativePath.isEmpty
-                        ? newFileName
-                        : "\(workspace.currentRelativePath)/\(newFileName)"
-                    try? workspace.writeFile(path, content: "")
-                    newFileName = ""
+                    createNewFile()
                 }
                 Button("Cancel", role: .cancel) { newFileName = "" }
             }
@@ -1327,15 +1384,11 @@ private struct AGFilesView: View {
                 TextField("folder_name", text: $newFolderName)
                     .textInputAutocapitalization(.never)
                 Button("Create") {
-                    let path = workspace.currentRelativePath.isEmpty
-                        ? newFolderName
-                        : "\(workspace.currentRelativePath)/\(newFolderName)"
-                    try? workspace.createDirectory(path)
-                    newFolderName = ""
+                    createNewFolder()
                 }
                 Button("Cancel", role: .cancel) { newFolderName = "" }
             }
-            .alert("Workspace", isPresented: Binding(
+            .alert("Files", isPresented: Binding(
                 get: { alertMessage != nil },
                 set: { if !$0 { alertMessage = nil } }
             )) {
@@ -1352,26 +1405,247 @@ private struct AGFilesView: View {
         return "doc.text"
     }
 
+    private func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func loadUbuntuDir(_ targetPath: String) {
+        guard !isLoadingUbuntu else { return }
+        isLoadingUbuntu = true
+        Task {
+            defer { isLoadingUbuntu = false }
+            let targetExpr = targetPath.isEmpty ? "\"$HOME\"" : shellQuote(targetPath)
+            let cmd = """
+            echo "__LS_BEGIN__"
+            RESOLVED=$(cd \(targetExpr) 2>/dev/null && pwd)
+            echo "PWD:$RESOLVED"
+            if [ -n "$RESOLVED" ]; then
+                find "$RESOLVED" -maxdepth 1 -mindepth 1 -printf '%y\\t%s\\t%f\\n' 2>/dev/null
+            fi
+            echo "__LS_END__"
+            """
+            let raw = await agent.runUbuntuShell(cmd, system: system)
+            var block = raw.replacingOccurrences(of: "\r", with: "")
+            if let b = block.range(of: "__LS_BEGIN__") {
+                block = String(block[b.upperBound...])
+            }
+            if let e = block.range(of: "__LS_END__") {
+                block = String(block[..<e.lowerBound])
+            }
+            var resolvedDir = targetPath
+            var parsed: [AGWorkspaceFile] = []
+            for line in block.components(separatedBy: "\n") {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("PWD:") {
+                    let dir = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !dir.isEmpty {
+                        resolvedDir = dir
+                    }
+                    continue
+                }
+                let cols = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+                guard cols.count == 3 else { continue }
+                let kind = cols[0].trimmingCharacters(in: .whitespaces)
+                let size = Int64(cols[1].trimmingCharacters(in: .whitespaces)) ?? 0
+                let name = cols[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let fullPath = resolvedDir == "/" ? "/\(name)" : "\(resolvedDir)/\(name)"
+                parsed.append(AGWorkspaceFile(
+                    id: fullPath,
+                    name: name,
+                    relativePath: fullPath,
+                    isDirectory: kind == "d",
+                    size: size
+                ))
+            }
+            ubuntuPath = resolvedDir
+            ubuntuFiles = parsed.sorted { lhs, rhs in
+                if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+        }
+    }
+
     private func handleTap(_ item: AGWorkspaceFile) {
-        if item.isDirectory {
-            workspace.currentRelativePath = item.relativePath
-            workspace.refresh()
-        } else if item.isArchive {
-            extract(item)
-        } else if let text = try? workspace.readFile(item.relativePath) {
-            fileContent = text
-            selectedFile = item
+        if mode == .ubuntu {
+            if item.isDirectory {
+                loadUbuntuDir(item.relativePath)
+            } else if item.isArchive {
+                extract(item)
+            } else {
+                Task {
+                    guard let fs = system.guestFileSystem else {
+                        alertMessage = "Ubuntu filesystem is not ready."
+                        return
+                    }
+                    do {
+                        let data = try await fs.contents(of: item.relativePath)
+                        if let text = String(data: data, encoding: .utf8) {
+                            fileContent = text
+                            selectedFile = item
+                        } else {
+                            alertMessage = "Binary file cannot be opened in text editor. Long-press to attach to Agent."
+                        }
+                    } catch {
+                        alertMessage = error.localizedDescription
+                    }
+                }
+            }
         } else {
-            alertMessage = "Binary file cannot be opened in text editor. Long-press to attach to Agent."
+            if item.isDirectory {
+                workspace.currentRelativePath = item.relativePath
+                workspace.refresh()
+            } else if item.isArchive {
+                extract(item)
+            } else if let text = try? workspace.readFile(item.relativePath) {
+                fileContent = text
+                selectedFile = item
+            } else {
+                alertMessage = "Binary file cannot be opened in text editor. Long-press to attach to Agent."
+            }
+        }
+    }
+
+    private func saveEditedFile(_ file: AGWorkspaceFile) {
+        if mode == .ubuntu {
+            Task {
+                do {
+                    try await system.guestFileSystem?.writeFile(file.relativePath, contents: Data(fileContent.utf8), permissions: 0o644)
+                    selectedFile = nil
+                    loadUbuntuDir(ubuntuPath)
+                } catch {
+                    alertMessage = error.localizedDescription
+                }
+            }
+        } else {
+            try? workspace.writeFile(file.relativePath, content: fileContent)
+            selectedFile = nil
+        }
+    }
+
+    private func createNewFile() {
+        let name = newFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        newFileName = ""
+        guard !name.isEmpty else { return }
+        if mode == .ubuntu {
+            let base = ubuntuPath.isEmpty ? "/root" : ubuntuPath
+            let full = base == "/" ? "/\(name)" : "\(base)/\(name)"
+            Task {
+                do {
+                    try await system.guestFileSystem?.writeFile(full, contents: Data(), permissions: 0o644)
+                    loadUbuntuDir(base)
+                } catch {
+                    alertMessage = error.localizedDescription
+                }
+            }
+        } else {
+            let path = workspace.currentRelativePath.isEmpty ? name : "\(workspace.currentRelativePath)/\(name)"
+            try? workspace.writeFile(path, content: "")
+        }
+    }
+
+    private func createNewFolder() {
+        let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        newFolderName = ""
+        guard !name.isEmpty else { return }
+        if mode == .ubuntu {
+            let base = ubuntuPath.isEmpty ? "/root" : ubuntuPath
+            let full = base == "/" ? "/\(name)" : "\(base)/\(name)"
+            Task {
+                do {
+                    try await system.guestFileSystem?.createDirectory(full, withIntermediateDirectories: true)
+                    loadUbuntuDir(base)
+                } catch {
+                    alertMessage = error.localizedDescription
+                }
+            }
+        } else {
+            let path = workspace.currentRelativePath.isEmpty ? name : "\(workspace.currentRelativePath)/\(name)"
+            try? workspace.createDirectory(path)
+        }
+    }
+
+    private func deleteItem(_ item: AGWorkspaceFile) {
+        if mode == .ubuntu {
+            Task {
+                _ = await agent.runUbuntuShell("rm -rf \(shellQuote(item.relativePath))", system: system)
+                loadUbuntuDir(ubuntuPath)
+            }
+        } else {
+            try? workspace.deleteItem(item.relativePath)
+        }
+    }
+
+    private func handleImport(_ result: Result<[URL], any Error>) {
+        switch result {
+        case let .success(urls):
+            if mode == .ubuntu {
+                let base = ubuntuPath.isEmpty ? "/root" : ubuntuPath
+                Task {
+                    var imported: [String] = []
+                    for url in urls {
+                        let accessed = url.startAccessingSecurityScopedResource()
+                        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                        do {
+                            let data = try Data(contentsOf: url)
+                            let dest = base == "/" ? "/\(url.lastPathComponent)" : "\(base)/\(url.lastPathComponent)"
+                            try await system.guestFileSystem?.writeFile(dest, contents: data, permissions: 0o644)
+                            imported.append(url.lastPathComponent)
+                        } catch {
+                            alertMessage = error.localizedDescription
+                        }
+                    }
+                    if !imported.isEmpty {
+                        alertMessage = "Imported to Ubuntu: \(imported.joined(separator: ", "))"
+                        loadUbuntuDir(base)
+                    }
+                }
+            } else {
+                var imported: [String] = []
+                for url in urls {
+                    do {
+                        let rel = try workspace.importExternalURL(url, into: workspace.currentRelativePath)
+                        imported.append((rel as NSString).lastPathComponent)
+                    } catch {
+                        alertMessage = error.localizedDescription
+                    }
+                }
+                if !imported.isEmpty {
+                    alertMessage = "Imported: \(imported.joined(separator: ", "))"
+                }
+            }
+        case let .failure(err):
+            alertMessage = err.localizedDescription
         }
     }
 
     private func extract(_ item: AGWorkspaceFile) {
-        do {
-            let dest = try workspace.extractArchive(item.relativePath)
-            alertMessage = "Extracted to \(dest)/"
-        } catch {
-            alertMessage = "Extract failed: \(error.localizedDescription)"
+        if mode == .ubuntu {
+            Task {
+                let archive = item.relativePath
+                let parent = (archive as NSString).deletingLastPathComponent
+                let baseName = item.name.replacingOccurrences(of: "\\.(zip|tar\\.gz|tgz|tar\\.xz|txz|tar\\.bz2|tar)$", with: "", options: .regularExpression)
+                let dest = parent == "/" ? "/\(baseName)" : "\(parent)/\(baseName)"
+                let qArchive = shellQuote(archive)
+                let qDest = shellQuote(dest)
+                let lower = item.name.lowercased()
+                let cmd: String
+                if lower.hasSuffix(".zip") {
+                    cmd = "mkdir -p \(qDest) && (unzip -o \(qArchive) -d \(qDest) || python3 -m zipfile -e \(qArchive) \(qDest))"
+                } else {
+                    cmd = "mkdir -p \(qDest) && tar -xf \(qArchive) -C \(qDest)"
+                }
+                let out = await agent.runUbuntuShell(cmd, system: system)
+                alertMessage = "Extracted to \(dest)/\n\(out)"
+                loadUbuntuDir(ubuntuPath)
+            }
+        } else {
+            do {
+                let dest = try workspace.extractArchive(item.relativePath)
+                alertMessage = "Extracted to \(dest)/"
+            } catch {
+                alertMessage = "Extract failed: \(error.localizedDescription)"
+            }
         }
     }
 }

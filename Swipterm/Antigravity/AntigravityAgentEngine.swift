@@ -641,7 +641,7 @@ final class AntigravityAgentEngine: ObservableObject {
         messages.append(AGChatMessage(role: "user", text: displayPrompt, tools: [], attachedFiles: attachedFiles))
 
         let savedHistoryCount = historyContents.count
-        let enrichedPrompt = buildEnrichedPrompt(displayPrompt, attachedFiles: attachedFiles, workspace: workspace)
+        let enrichedPrompt = await buildEnrichedPrompt(displayPrompt, attachedFiles: attachedFiles, workspace: workspace, system: system)
 
         let task = Task { @MainActor in
             var activeTools: [String] = []
@@ -838,8 +838,9 @@ final class AntigravityAgentEngine: ObservableObject {
     private func buildEnrichedPrompt(
         _ prompt: String,
         attachedFiles: [String],
-        workspace: AntigravityWorkspace
-    ) -> String {
+        workspace: AntigravityWorkspace,
+        system: LinuxSystem
+    ) async -> String {
         var blocks: [String] = [prompt]
 
         let tokens = prompt.split(whereSeparator: { $0.isWhitespace })
@@ -858,7 +859,20 @@ final class AntigravityAgentEngine: ObservableObject {
 
         if !attachedFiles.isEmpty {
             for relPath in attachedFiles {
-                if let content = try? workspace.readFile(relPath) {
+                if relPath.hasPrefix("/"), let fs = system.guestFileSystem,
+                   let data = try? await fs.contents(of: relPath),
+                   let content = String(data: data, encoding: .utf8) {
+                    let clipped = content.count > 24000
+                        ? String(content.prefix(24000)) + "\n...[truncated]"
+                        : content
+                    blocks.append("""
+                    <attached_file path="\(relPath)">
+                    \(clipped)
+                    </attached_file>
+                    """)
+                } else if relPath.hasPrefix("/") {
+                    blocks.append("<attached_file path=\"\(relPath)\">[Binary or unreadable file in Ubuntu at \(relPath)]</attached_file>")
+                } else if let content = try? workspace.readFile(relPath) {
                     let clipped = content.count > 24000
                         ? String(content.prefix(24000)) + "\n...[truncated]"
                         : content
@@ -919,6 +933,10 @@ final class AntigravityAgentEngine: ObservableObject {
         } catch {
             return "Tool error: \(error.localizedDescription)"
         }
+    }
+
+    func runUbuntuShell(_ command: String, system: LinuxSystem) async -> String {
+        await runInUbuntu(command, system: system)
     }
 
     private func runInUbuntu(_ command: String, system: LinuxSystem) async -> String {
