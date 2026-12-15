@@ -1,4 +1,5 @@
 import Perception
+import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -75,6 +76,8 @@ private struct AGAgentView: View {
     @State private var keyDraft = ""
     @State private var showSessionsSheet = false
     @State private var showWorkspacePicker = false
+    @State private var showPhotoPicker = false
+    @State private var pendingImages: [Data] = []
     @State private var showSkillBrowser = false
     @FocusState private var isPromptFocused: Bool
 
@@ -213,6 +216,11 @@ private struct AGAgentView: View {
                     isPresented: $showWorkspacePicker
                 )
             }
+            .sheet(isPresented: $showPhotoPicker) {
+                AGPhotoPickerSheet { pickedData in
+                    pendingImages.append(contentsOf: pickedData)
+                }
+            }
         }
     }
 
@@ -349,9 +357,37 @@ private struct AGAgentView: View {
 
     private var composerBar: some View {
         let hasText = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let canSend = (hasText || !pendingAttachments.isEmpty) && !agent.isThinking
+        let canSend = (hasText || !pendingAttachments.isEmpty || !pendingImages.isEmpty) && !agent.isThinking
 
         return VStack(alignment: .leading, spacing: 8) {
+            if !pendingImages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(pendingImages.enumerated()), id: \.offset) { idx, imgData in
+                            if let uiImg = UIImage(data: imgData) {
+                                ZStack(alignment: .topTrailing) {
+                                    Image(uiImage: uiImg)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 52, height: 52)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    Button {
+                                        pendingImages.remove(at: idx)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundColor(.white)
+                                            .background(Color.black.opacity(0.6).clipShape(Circle()))
+                                    }
+                                    .offset(x: 4, y: -4)
+                                }
+                                .padding(.top, 4)
+                            }
+                        }
+                    }
+                }
+            }
+
             if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -385,6 +421,18 @@ private struct AGAgentView: View {
                 .focused($isPromptFocused)
 
             HStack(spacing: 8) {
+                Button {
+                    isPromptFocused = false
+                    showPhotoPicker = true
+                } label: {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(Color(white: 0.82))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.06))
+                        .cornerRadius(8)
+                }
+
                 Button {
                     isPromptFocused = false
                     workspace.refresh()
@@ -479,12 +527,20 @@ private struct AGAgentView: View {
                     Button {
                         let txt = promptText
                         let files = pendingAttachments
+                        let imgs = pendingImages
                         promptText = ""
                         pendingAttachments = []
+                        pendingImages = []
                         showSkillBrowser = false
                         isPromptFocused = false
                         Task {
-                            await agent.send(txt, attachedFiles: files, workspace: workspace, system: system)
+                            await agent.send(
+                                txt,
+                                attachedFiles: files,
+                                attachedImages: imgs,
+                                workspace: workspace,
+                                system: system
+                            )
                         }
                     } label: {
                         Image(systemName: "arrow.up")
@@ -718,6 +774,21 @@ private struct AGMessageRow: View {
             HStack {
                 Spacer(minLength: 44)
                 VStack(alignment: .trailing, spacing: 6) {
+                    if let imgs = message.attachedImages, !imgs.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(imgs.enumerated()), id: \.offset) { _, imgData in
+                                    if let uiImg = UIImage(data: imgData) {
+                                        Image(uiImage: uiImg)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 84, height: 84)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !message.attachedFiles.isEmpty {
                         HStack(spacing: 4) {
                             ForEach(message.attachedFiles, id: \.self) { path in
@@ -1685,6 +1756,79 @@ private struct ScrollDismissesKeyboardCompatModifier: ViewModifier {
             content.scrollDismissesKeyboard(.interactively)
         } else {
             content
+        }
+    }
+}
+
+private struct AGPhotoPickerSheet: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+    let onPick: ([Data]) -> Void
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration(photoLibrary: .shared())
+        config.selectionLimit = 4
+        config.filter = .images
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let parent: AGPhotoPickerSheet
+
+        init(parent: AGPhotoPickerSheet) {
+            self.parent = parent
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            guard !results.isEmpty else {
+                Task { @MainActor in parent.dismiss() }
+                return
+            }
+            let providers = results.map(\.itemProvider).filter { $0.canLoadObject(ofClass: UIImage.self) }
+            guard !providers.isEmpty else {
+                Task { @MainActor in parent.dismiss() }
+                return
+            }
+            let group = DispatchGroup()
+            var collected: [Data] = []
+            let lock = NSLock()
+            for provider in providers {
+                group.enter()
+                provider.loadObject(ofClass: UIImage.self) { object, _ in
+                    defer { group.leave() }
+                    guard let image = object as? UIImage,
+                          let jpeg = Self.compressedJPEG(from: image) else { return }
+                    lock.lock()
+                    collected.append(jpeg)
+                    lock.unlock()
+                }
+            }
+            group.notify(queue: .main) { [weak self] in
+                guard let self else { return }
+                if !collected.isEmpty {
+                    self.parent.onPick(collected)
+                }
+                self.parent.dismiss()
+            }
+        }
+
+        private nonisolated static func compressedJPEG(from image: UIImage) -> Data? {
+            let maxDim: CGFloat = 1600
+            let size = image.size
+            let scale = min(1.0, maxDim / max(size.width, size.height))
+            let targetSize = CGSize(width: size.width * scale, height: size.height * scale)
+            let renderer = UIGraphicsImageRenderer(size: targetSize)
+            let resized = renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+            return resized.jpegData(compressionQuality: 0.8)
         }
     }
 }

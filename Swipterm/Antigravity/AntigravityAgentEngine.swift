@@ -66,6 +66,7 @@ struct AGChatMessage: Identifiable, Codable, Equatable {
     var text: String
     var tools: [String]
     var attachedFiles: [String]
+    var attachedImages: [Data]?
     var timestamp: Date
 
     init(
@@ -74,6 +75,7 @@ struct AGChatMessage: Identifiable, Codable, Equatable {
         text: String,
         tools: [String] = [],
         attachedFiles: [String] = [],
+        attachedImages: [Data]? = nil,
         timestamp: Date = Date()
     ) {
         self.id = id
@@ -81,6 +83,7 @@ struct AGChatMessage: Identifiable, Codable, Equatable {
         self.text = text
         self.tools = tools
         self.attachedFiles = attachedFiles
+        self.attachedImages = attachedImages
         self.timestamp = timestamp
     }
 }
@@ -620,11 +623,12 @@ final class AntigravityAgentEngine: ObservableObject {
     func send(
         _ prompt: String,
         attachedFiles: [String] = [],
+        attachedImages: [Data] = [],
         workspace: AntigravityWorkspace,
         system: LinuxSystem
     ) async {
         let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!clean.isEmpty || !attachedFiles.isEmpty), !isThinking else { return }
+        guard (!clean.isEmpty || !attachedFiles.isEmpty || !attachedImages.isEmpty), !isThinking else { return }
         if selectedProvider.requiresAPIKey && apiKey.isEmpty {
             errorMessage = "Tap the key icon above to set your \(selectedProvider.displayName) API Key."
             return
@@ -634,11 +638,17 @@ final class AntigravityAgentEngine: ObservableObject {
         isThinking = true
         activeToolName = nil
 
-        let displayPrompt = clean.isEmpty ? "Analyze attached files." : clean
+        let displayPrompt = clean.isEmpty ? (attachedImages.isEmpty ? "Analyze attached files." : "Analyze attached image(s).") : clean
         ensureActiveSession(firstPrompt: displayPrompt)
 
         let priorMessages = messages
-        messages.append(AGChatMessage(role: "user", text: displayPrompt, tools: [], attachedFiles: attachedFiles))
+        messages.append(AGChatMessage(
+            role: "user",
+            text: displayPrompt,
+            tools: [],
+            attachedFiles: attachedFiles,
+            attachedImages: attachedImages.isEmpty ? nil : attachedImages
+        ))
 
         let savedHistoryCount = historyContents.count
         let enrichedPrompt = await buildEnrichedPrompt(displayPrompt, attachedFiles: attachedFiles, workspace: workspace, system: system)
@@ -662,6 +672,7 @@ final class AntigravityAgentEngine: ObservableObject {
                     activeToolName = "agy"
                     let reply = try await sendViaAntigravityCLI(
                         prompt: enrichedPrompt,
+                        attachedImages: attachedImages,
                         priorMessages: priorMessages,
                         system: system
                     )
@@ -688,7 +699,16 @@ final class AntigravityAgentEngine: ObservableObject {
                     return
                 }
             } else if selectedProvider == .gemini {
-                historyContents.append(["role": "user", "parts": [["text": enrichedPrompt]]])
+                var userParts: [[String: Any]] = [["text": enrichedPrompt]]
+                for imgData in attachedImages {
+                    userParts.append([
+                        "inlineData": [
+                            "mimeType": "image/jpeg",
+                            "data": imgData.base64EncodedString()
+                        ]
+                    ])
+                }
+                historyContents.append(["role": "user", "parts": userParts])
                 persistCurrentSession()
 
                 for _ in 0..<12 {
@@ -756,7 +776,18 @@ final class AntigravityAgentEngine: ObservableObject {
                     let role = msg.role == "assistant" ? "assistant" : "user"
                     openAIMessages.append(["role": role, "content": msg.text])
                 }
-                openAIMessages.append(["role": "user", "content": enrichedPrompt])
+                if attachedImages.isEmpty {
+                    openAIMessages.append(["role": "user", "content": enrichedPrompt])
+                } else {
+                    var contentItems: [[String: Any]] = [["type": "text", "text": enrichedPrompt]]
+                    for imgData in attachedImages {
+                        contentItems.append([
+                            "type": "image_url",
+                            "image_url": ["url": "data:image/jpeg;base64,\(imgData.base64EncodedString())"]
+                        ])
+                    }
+                    openAIMessages.append(["role": "user", "content": contentItems])
+                }
                 persistCurrentSession()
 
                 for _ in 0..<12 {
@@ -1065,9 +1096,21 @@ final class AntigravityAgentEngine: ObservableObject {
 
     private func sendViaAntigravityCLI(
         prompt: String,
+        attachedImages: [Data],
         priorMessages: [AGChatMessage],
         system: LinuxSystem
     ) async throws -> String {
+        var imagePaths: [String] = []
+        if !attachedImages.isEmpty, let fs = system.guestFileSystem {
+            let stamp = Int(Date().timeIntervalSince1970)
+            for (idx, data) in attachedImages.enumerated() {
+                let path = "/tmp/agy_img_\(stamp)_\(idx).jpg"
+                if (try? await fs.writeFile(path, contents: data, permissions: 0o644)) != nil {
+                    imagePaths.append(path)
+                }
+            }
+        }
+
         var fullPrompt = ""
         if !priorMessages.isEmpty {
             let recent = priorMessages.suffix(8).map { msg in
@@ -1076,8 +1119,13 @@ final class AntigravityAgentEngine: ObservableObject {
             }.joined(separator: "\n\n")
             fullPrompt += "Previous conversation:\n\(recent)\n\n"
         }
+        if !imagePaths.isEmpty {
+            let refs = imagePaths.map { "@\($0)" }.joined(separator: " ")
+            fullPrompt += "Attached images: \(refs)\n\n"
+        }
         fullPrompt += "User:\n\(prompt)"
 
+        let cleanupPaths = imagePaths.map { "'\($0)'" }.joined(separator: " ")
         let b64 = Data(fullPrompt.utf8).base64EncodedString()
         let cmd = """
         export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
@@ -1090,7 +1138,7 @@ final class AntigravityAgentEngine: ObservableObject {
         TERM=dumb agy -p "$(cat /tmp/agy_prompt.txt)" --output-format text < /dev/null
         echo ""
         echo "__AGY_END__"
-        rm -f /tmp/agy_prompt.txt
+        rm -f /tmp/agy_prompt.txt \(cleanupPaths)
         """
         let raw = await runInUbuntu(cmd, system: system)
         var cleaned = Self.stripANSI(raw)
