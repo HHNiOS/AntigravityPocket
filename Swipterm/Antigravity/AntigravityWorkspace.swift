@@ -92,10 +92,38 @@ final class AntigravityWorkspace: ObservableObject {
         if !fm.fileExists(atPath: geminiMD.path) {
             let starter = """
             # Antigravity Rules
-            - Operate strictly inside Documents/Workspace.
+            - Operate strictly inside Documents/Workspace or the Ubuntu ARM64 container.
             - Use run_command to execute code inside the Ubuntu container.
+            - For iOS tweaks / Mach-O dylibs / deb packages, ALWAYS use `pocket-theos` (`$HOME/theos`) instead of upstream `install-theos` to prevent RAM overflow on iOS.
+            - Store large temporary archives or build intermediates in `/var/tmp` (disk-backed), NEVER in `/tmp` (RAM tmpfs).
             """
             try? starter.write(to: geminiMD, atomically: true, encoding: .utf8)
+        }
+
+        let pocketTheosSkillDir = skillsDir.appendingPathComponent("pocket-theos", isDirectory: true)
+        let pocketTheosSkillMD = pocketTheosSkillDir.appendingPathComponent("SKILL.md")
+        if !fm.fileExists(atPath: pocketTheosSkillMD.path) {
+            try? fm.createDirectory(at: pocketTheosSkillDir, withIntermediateDirectories: true)
+            let skillContent = """
+            ---
+            name: pocket-theos
+            description: Low-RAM custom Theos toolchain for Swipterm Ubuntu ARM64 on iOS (pocket-theos install, doctor, new, build)
+            ---
+
+            # PocketTheos (Swipterm iOS ARM64 Low-RAM Theos)
+
+            Never run upstream `install-theos` (its 3.5 GB Swift tarball + `/tmp` tmpfs + multi-threaded `git index-pack` causes iOS Jetsam OOM).
+            Always use `pocket-theos` inside Ubuntu:
+
+            - Install / repair toolchain & SDK: `pocket-theos install`
+            - Verify compiler, `ld64.lld`, `ldid`, and `iPhoneOS.sdk`: `pocket-theos doctor`
+            - Scaffold project:
+              - Rootless tweak (`/var/jb`): `pocket-theos new tweak MyTweak com.target.app rootless`
+              - Rootful tweak: `pocket-theos new tweak MyTweak com.target.app rootful`
+              - Jailed dylib (ESign / Feather / Sideloadly): `pocket-theos new jailed MyMenu com.target.app`
+            - Compile with low-RAM guard (`TMPDIR=/var/tmp/theos-tmp`, `-j1`, gzip deb): `pocket-theos build /path/to/project`
+            """
+            try? skillContent.write(to: pocketTheosSkillMD, atomically: true, encoding: .utf8)
         }
     }
 

@@ -37,9 +37,26 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
     var defaultModels: [String] {
         switch self {
         case .gemini:
-            return ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-4-hydrogen-medium"]
+            return ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
         case .antigravityCLI:
-            return ["agy-default", "gemini-4-hydrogen-medium", "gemini-2.5-pro", "gemini-2.5-flash"]
+            return [
+                "agy-default",
+                "gemini-4-carbon-high",
+                "gemini-4-carbon-medium",
+                "gemini-4-carbon-low",
+                "gemini-4-neon-xhigh",
+                "gemini-4-neon-high",
+                "gemini-4-neon-medium",
+                "gemini-4-neon-low",
+                "gemini-4-hydrogen-xhigh",
+                "gemini-4-hydrogen-high",
+                "gemini-4-hydrogen-medium",
+                "gemini-4-hydrogen-low",
+                "Orchestrator (Carbon)",
+                "Orchestrator (Neon)",
+                "claude-sonnet-5-5-thinking",
+                "claude-opus-5-5-thinking"
+            ]
         case .opencode:
             return ["opencode/big-pickle", "google/gemini-2.5-pro", "google/gemini-2.5-flash", "anthropic/claude-sonnet-4-5", "openai/gpt-4o"]
         case .openai:
@@ -113,9 +130,18 @@ final class AntigravityAgentEngine: ObservableObject {
     @Published var apiKey: String
     @Published var customBaseURL: String
     @Published var availableModels: [String]
+    @Published var providerModels: [AGAIProvider: [String]]
     @Published var agyAuthURL: URL?
+    @Published var agyAuthURLTrigger: Int = 0
     @Published var agyAuthStatus: String = ""
     @Published var isAgyAuthRunning = false
+    @Published var isAgySignedIn = false
+    @Published var agyAccountSummary: String = ""
+
+    @Published var isInstallingTheos = false
+    @Published var isTheosInstalled = false
+    @Published var theosStatusSummary: String = "PocketTheos (Low-RAM ARM64)"
+    @Published var theosInstallLog: String = ""
 
     private var historyContents: [[String: Any]] = []
     private var openCodeSessionID: String?
@@ -135,9 +161,21 @@ final class AntigravityAgentEngine: ObservableObject {
         let savedBase = UserDefaults.standard.string(forKey: "ag_base_url_\(savedProvider.rawValue)") ?? savedProvider.defaultBaseURL
         self.customBaseURL = savedBase.isEmpty ? savedProvider.defaultBaseURL : savedBase
 
+        var initialMap: [AGAIProvider: [String]] = [:]
+        for p in AGAIProvider.allCases {
+            var list = p.defaultModels
+            if let saved = UserDefaults.standard.string(forKey: "ag_model_\(p.rawValue)"),
+               !saved.isEmpty,
+               !list.contains(saved) {
+                list.insert(saved, at: 0)
+            }
+            initialMap[p] = list
+        }
+        self.providerModels = initialMap
+
         let savedModel = UserDefaults.standard.string(forKey: "ag_model_\(savedProvider.rawValue)")
         self.selectedModel = (savedModel?.isEmpty == false) ? savedModel! : savedProvider.defaultModels.first!
-        self.availableModels = savedProvider.defaultModels
+        self.availableModels = initialMap[savedProvider] ?? savedProvider.defaultModels
 
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("Antigravity", isDirectory: true)
@@ -168,6 +206,18 @@ final class AntigravityAgentEngine: ObservableObject {
         return saved.isEmpty ? provider.defaultBaseURL : saved
     }
 
+    func models(for provider: AGAIProvider) -> [String] {
+        providerModels[provider] ?? provider.defaultModels
+    }
+
+    func savedModel(for provider: AGAIProvider) -> String {
+        let list = models(for: provider)
+        if let saved = defaults.string(forKey: "ag_model_\(provider.rawValue)"), !saved.isEmpty {
+            return saved
+        }
+        return list.first ?? provider.defaultModels.first!
+    }
+
     var currentSessionTitle: String {
         if let id = currentSessionID, let session = sessions.first(where: { $0.id == id }) {
             return session.title
@@ -175,27 +225,45 @@ final class AntigravityAgentEngine: ObservableObject {
         return "New Chat"
     }
 
-    func switchProvider(_ provider: AGAIProvider) {
+    func switchProvider(_ provider: AGAIProvider, system: LinuxSystem? = nil) {
         selectedProvider = provider
         defaults.set(provider.rawValue, forKey: "ag_selected_provider")
         apiKey = Self.loadAPIKey(for: provider)
         customBaseURL = baseURL(for: provider)
-        availableModels = provider.defaultModels
-        let savedModel = defaults.string(forKey: "ag_model_\(provider.rawValue)")
-        selectedModel = (savedModel?.isEmpty == false) ? savedModel! : provider.defaultModels.first!
+        let list = models(for: provider)
+        availableModels = list
+        selectedModel = savedModel(for: provider)
+        if !availableModels.contains(selectedModel) {
+            availableModels.insert(selectedModel, at: 0)
+            providerModels[provider] = availableModels
+        }
         errorMessage = nil
-        if !apiKey.isEmpty {
-            Task { await fetchAvailableModels() }
+        if !provider.requiresAPIKey || !apiKey.isEmpty {
+            Task { await fetchAvailableModels(for: provider, system: system) }
         }
     }
 
-    func selectModel(_ model: String) {
+    func selectModel(_ model: String, for provider: AGAIProvider? = nil, system: LinuxSystem? = nil) {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        selectedModel = trimmed
-        defaults.set(trimmed, forKey: "ag_model_\(selectedProvider.rawValue)")
-        if !availableModels.contains(trimmed) {
-            availableModels.insert(trimmed, at: 0)
+        let targetProvider = provider ?? selectedProvider
+        defaults.set(trimmed, forKey: "ag_model_\(targetProvider.rawValue)")
+
+        var list = models(for: targetProvider)
+        if !list.contains(trimmed) {
+            list.insert(trimmed, at: 0)
+            providerModels[targetProvider] = list
+        }
+
+        if targetProvider == selectedProvider {
+            selectedModel = trimmed
+            availableModels = list
+        }
+
+        if targetProvider == .antigravityCLI, let system, system.state == .running {
+            Task {
+                await syncAgySettingsModel(trimmed, system: system)
+            }
         }
     }
 
@@ -203,7 +271,9 @@ final class AntigravityAgentEngine: ObservableObject {
         provider: AGAIProvider,
         key: String,
         baseURL: String,
-        customModel: String? = nil
+        selectedModelChoice: String? = nil,
+        customModel: String? = nil,
+        system: LinuxSystem? = nil
     ) {
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -220,18 +290,22 @@ final class AntigravityAgentEngine: ObservableObject {
         defaults.set(provider.rawValue, forKey: "ag_selected_provider")
         apiKey = trimmedKey
         customBaseURL = finalBase
-        availableModels = provider.defaultModels
+        availableModels = models(for: provider)
         errorMessage = nil
 
-        if let customModel, !customModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            selectModel(customModel)
+        let trimmedCustom = customModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedChoice = selectedModelChoice?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedCustom.isEmpty {
+            selectModel(trimmedCustom, for: provider, system: system)
+        } else if !trimmedChoice.isEmpty {
+            selectModel(trimmedChoice, for: provider, system: system)
         } else {
-            let savedModel = defaults.string(forKey: "ag_model_\(provider.rawValue)")
-            selectedModel = (savedModel?.isEmpty == false) ? savedModel! : provider.defaultModels.first!
+            let fallback = savedModel(for: provider)
+            selectModel(fallback, for: provider, system: system)
         }
 
-        if !trimmedKey.isEmpty {
-            Task { await fetchAvailableModels() }
+        if !provider.requiresAPIKey || !trimmedKey.isEmpty {
+            Task { await fetchAvailableModels(for: provider, system: system) }
         }
     }
 
@@ -242,33 +316,173 @@ final class AntigravityAgentEngine: ObservableObject {
         activeToolName = nil
     }
 
-    func fetchAvailableModels() async {
-        if selectedProvider.requiresAPIKey && apiKey.isEmpty { return }
-        switch selectedProvider {
+    func fetchAvailableModels(for provider: AGAIProvider? = nil, system: LinuxSystem? = nil) async {
+        let target = provider ?? selectedProvider
+        let key = target == selectedProvider ? apiKey : Self.loadAPIKey(for: target)
+        if target.requiresAPIKey && key.isEmpty { return }
+        switch target {
         case .gemini:
-            await fetchGeminiModels()
+            await fetchGeminiModels(key: key)
         case .antigravityCLI:
-            break
+            if let system {
+                await fetchAgyModels(system: system)
+            }
         case .opencode:
-            await fetchOpenCodeModels()
+            await fetchOpenCodeModels(baseOverride: baseURL(for: .opencode))
         case .openai, .deepseek, .custom:
-            await fetchOpenAIModels()
+            await fetchOpenAIModels(provider: target, key: key, baseOverride: baseURL(for: target))
         }
+    }
+
+    // MARK: - Antigravity CLI (agy) Install, Fast OAuth Login & Model Sync
+
+    private nonisolated static var ensureAgyBootstrapScript: String {
+        #"""
+        mkdir -p -m 1777 /var/tmp 2>/dev/null || true
+        export TMPDIR=/var/tmp TEMP=/var/tmp TMP=/var/tmp
+        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:/run/host-bin:$PATH"
+        export AGY_CLI_DISABLE_AUTO_UPDATE=true
+        rm -f "$HOME/.gemini/antigravity-cli/updater/update.lock" 2>/dev/null || true
+
+        if ! command -v agy >/dev/null 2>&1; then
+            AGY_WORK="/var/tmp/agy_install_$$"
+            mkdir -p "$AGY_WORK" "$HOME/.local/bin"
+            AGY_PLAT="linux_arm64"
+            if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+                AGY_PLAT="linux_arm64_musl"
+            fi
+            if command -v swipterm-fetch >/dev/null 2>&1; then
+                if swipterm-fetch "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${AGY_PLAT}.json" > "$AGY_WORK/manifest.json" 2>/dev/null; then
+                    AGY_URL=$(grep -o '"url"[[:space:]]*:[[:space:]]*"[^"]*"' "$AGY_WORK/manifest.json" | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
+                    if [ -n "$AGY_URL" ]; then
+                        swipterm-fetch --decompress "$AGY_URL" | tar -xf - -C "$AGY_WORK" 2>/dev/null || true
+                        if [ -f "$AGY_WORK/antigravity" ]; then
+                            mv -f "$AGY_WORK/antigravity" "$HOME/.local/bin/agy"
+                            chmod 0755 "$HOME/.local/bin/agy"
+                            "$HOME/.local/bin/agy" install --skip-aliases >/dev/null 2>&1 || true
+                        fi
+                    fi
+                fi
+            fi
+            rm -rf "$AGY_WORK"
+            if ! command -v agy >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+                curl -fsSL https://antigravity.google/cli/install.sh | bash
+            fi
+        fi
+
+        mkdir -p "$HOME/.gemini/antigravity-cli"
+        if [ ! -s "$HOME/.gemini/antigravity-cli/settings.json" ]; then
+            printf '{\n  "toolPermission": "always-proceed"\n}\n' > "$HOME/.gemini/antigravity-cli/settings.json"
+        fi
+        """#
+    }
+
+    private func syncAgySettingsModel(_ model: String, system: LinuxSystem) async {
+        let modelVal = (model == "agy-default") ? "" : model
+        let b64Model = Data(modelVal.utf8).base64EncodedString()
+        let cmd = """
+        mkdir -p "$HOME/.gemini/antigravity-cli"
+        SETTINGS="$HOME/.gemini/antigravity-cli/settings.json"
+        MODEL_VAL="$(printf '%s' '\(b64Model)' | base64 -d)"
+        if command -v python3 >/dev/null 2>&1; then
+            MODEL_VAL="$MODEL_VAL" SETTINGS="$SETTINGS" python3 - <<'PY'
+        import json, os
+        p = os.environ["SETTINGS"]
+        m = os.environ["MODEL_VAL"]
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data.setdefault("toolPermission", "always-proceed")
+        if m:
+            data["model"] = m
+        else:
+            data.pop("model", None)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        PY
+        fi
+        """
+        _ = await runInUbuntu(cmd, system: system, timeoutSeconds: 15)
     }
 
     func installAntigravityCLI(system: LinuxSystem) async -> String {
         let cmd = """
-        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
-        if ! command -v agy >/dev/null 2>&1; then
-            curl -fsSL https://antigravity.google/cli/install.sh | bash
-        fi
-        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
+        \(Self.ensureAgyBootstrapScript)
         which agy && agy --version
         """
-        return await runInUbuntu(cmd, system: system)
+        let out = await runInUbuntu(cmd, system: system, timeoutSeconds: 180)
+        await refreshAgyAuthStatus(system: system)
+        return out
     }
 
-    func startAgyInAppLogin(system: LinuxSystem) {
+    func refreshAgyAuthStatus(system: LinuxSystem) async {
+        guard system.state == .running else { return }
+        let cmd = """
+        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:/run/host-bin:$PATH"
+        export AGY_CLI_DISABLE_AUTO_UPDATE=true
+        if ! command -v agy >/dev/null 2>&1; then
+            echo "__AGY_NOT_INSTALLED__"
+            exit 0
+        fi
+        OUT=$(TERM=dumb NO_COLOR=1 agy login --status 2>&1)
+        CODE=$?
+        echo "__AGY_STATUS_BEGIN__"
+        echo "EXIT:$CODE"
+        echo "$OUT"
+        echo "__AGY_STATUS_END__"
+        """
+        let raw = await runInUbuntu(cmd, system: system, timeoutSeconds: 20)
+        let clean = Self.stripANSI(raw).replacingOccurrences(of: "\r", with: "")
+        if clean.contains("__AGY_NOT_INSTALLED__") {
+            isAgySignedIn = false
+            agyAccountSummary = ""
+            return
+        }
+        guard let b = clean.range(of: "__AGY_STATUS_BEGIN__"),
+              let e = clean.range(of: "__AGY_STATUS_END__"),
+              b.upperBound < e.lowerBound else {
+            return
+        }
+        let block = String(clean[b.upperBound..<e.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = block.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let exitZero = lines.first(where: { $0.hasPrefix("EXIT:") }) == "EXIT:0"
+        let infoLines = lines.filter { !$0.hasPrefix("EXIT:") }
+        let summary = infoLines.joined(separator: " ")
+
+        isAgySignedIn = exitZero
+        if exitZero {
+            agyAccountSummary = summary.isEmpty ? "Google Account (Signed in)" : summary
+            if !isAgyAuthRunning {
+                agyAuthStatus = "Signed in: \(agyAccountSummary)"
+            }
+            await fetchAgyModels(system: system)
+        } else {
+            agyAccountSummary = ""
+        }
+    }
+
+    func logoutAgy(system: LinuxSystem) async {
+        cancelAgyLogin()
+        guard system.state == .running else { return }
+        let cmd = """
+        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:/run/host-bin:$PATH"
+        export AGY_CLI_DISABLE_AUTO_UPDATE=true
+        if command -v agy >/dev/null 2>&1; then
+            TERM=dumb NO_COLOR=1 agy logout 2>&1 || true
+        fi
+        """
+        _ = await runInUbuntu(cmd, system: system, timeoutSeconds: 25)
+        isAgySignedIn = false
+        agyAccountSummary = ""
+        agyAuthURL = nil
+        agyAuthStatus = "Signed out. Tap 'Sign in with Google' to connect another account."
+    }
+
+    func startAgyInAppLogin(system: LinuxSystem, forceSwitchAccount: Bool = false) {
         cancelAgyLogin()
         guard system.state == .running else {
             agyAuthStatus = "Ubuntu VM is not running yet."
@@ -276,19 +490,28 @@ final class AntigravityAgentEngine: ObservableObject {
         }
         isAgyAuthRunning = true
         agyAuthURL = nil
-        agyAuthStatus = "Starting agy login..."
+        agyAuthStatus = forceSwitchAccount ? "Switching Google account..." : "Preparing agy login..."
 
         agyAuthTask = Task { @MainActor in
             do {
+                let logoutStep = forceSwitchAccount ? "TERM=dumb NO_COLOR=1 agy logout >/dev/null 2>&1 || true" : ""
                 let cmd = """
-                export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
+                \(Self.ensureAgyBootstrapScript)
                 if ! command -v agy >/dev/null 2>&1; then
-                    curl -fsSL https://antigravity.google/cli/install.sh | bash
+                    echo "__AGY_INSTALL_FAILED__"
+                    exit 1
                 fi
-                export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
-                exec agy
+                \(logoutStep)
+                if TERM=dumb NO_COLOR=1 agy login --status >/dev/null 2>&1; then
+                    echo "__AGY_ALREADY_SIGNED_IN__"
+                    TERM=dumb NO_COLOR=1 agy login --status 2>&1 || true
+                    exit 0
+                fi
+                echo "__AGY_OAUTH_WAIT__"
+                BROWSER=/bin/true TERM=dumb NO_COLOR=1 exec agy login --no-browser
                 """
-                let handle = try await system.openSession(columns: 120, rows: 30, command: cmd)
+                // Wide 2048-column PTY prevents long Google OAuth2 URLs from wrapping across lines
+                let handle = try await system.openSession(columns: 2048, rows: 24, command: cmd)
                 let terminal = handle.terminal
                 let process = handle.process
                 self.agyAuthTerminal = terminal
@@ -297,52 +520,108 @@ final class AntigravityAgentEngine: ObservableObject {
                     var buffer = ""
                     while let data = await terminal.read() {
                         guard let chunk = String(data: data, encoding: .utf8) else { continue }
-                        buffer += Self.stripANSI(chunk)
-                        if buffer.count > 16000 {
-                            buffer = String(buffer.suffix(8000))
+                        buffer += Self.stripANSI(chunk).replacingOccurrences(of: "\r", with: "")
+                        if buffer.count > 24000 {
+                            buffer = String(buffer.suffix(12000))
                         }
-                        if let range = buffer.range(
-                            of: "https://accounts\\.google\\.com/o/oauth2/auth[^\\s\\r\\n]+",
-                            options: .regularExpression
-                        ) {
-                            let urlString = String(buffer[range])
-                            if let url = URL(string: urlString) {
-                                await MainActor.run {
-                                    if self?.agyAuthURL == nil {
-                                        self?.agyAuthURL = url
-                                        self?.agyAuthStatus = "Tap 'Open Google Login', copy the code, and paste it below."
-                                    }
-                                }
-                            }
-                        }
-                        if buffer.contains("Antigravity CLI") && buffer.contains("@") && buffer.contains(">") {
+                        if buffer.contains("__AGY_INSTALL_FAILED__") {
                             await MainActor.run {
-                                self?.agyAuthStatus = "Signed in! You can save and start chatting."
-                                self?.isAgyAuthRunning = false
+                                self?.agyAuthStatus = "Failed to install agy CLI. Check internet connection."
                             }
-                            try? process.send(.kill)
-                            terminal.close()
                             break
                         }
+                        if let url = Self.extractOAuthURL(from: buffer) {
+                            await MainActor.run {
+                                guard let self, self.agyAuthURL == nil else { return }
+                                self.agyAuthURL = url
+                                self.agyAuthURLTrigger &+= 1
+                                self.agyAuthStatus = "Sign in on Google, copy the code, and return here — it can paste in 1 tap."
+                            }
+                        }
                     }
+                    return buffer
                 }
-                _ = await process.termination
+
+                let termStatus = await process.termination
                 terminal.close()
-                await reader.value
+                let finalBuffer = await reader.value
+                self.agyAuthTerminal = nil
+                self.isAgyAuthRunning = false
+
+                await refreshAgyAuthStatus(system: system)
+                if self.isAgySignedIn {
+                    self.agyAuthURL = nil
+                    self.switchProvider(.antigravityCLI, system: system)
+                    self.agyAuthStatus = "Signed in (\(self.agyAccountSummary)). Antigravity CLI activated!"
+                } else if case let .exited(code) = termStatus, code != 0, !Task.isCancelled {
+                    let tail = finalBuffer.components(separatedBy: "\n")
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty && !$0.hasPrefix("__AGY_") }
+                        .suffix(3)
+                        .joined(separator: " | ")
+                    self.agyAuthStatus = tail.isEmpty ? "Login exited (\(code)). Try again." : "Login failed: \(tail)"
+                }
             } catch {
-                self.agyAuthStatus = "Login error: \(error.localizedDescription)"
+                self.agyAuthTerminal = nil
+                self.isAgyAuthRunning = false
+                if !Task.isCancelled {
+                    self.agyAuthStatus = "Login error: \(error.localizedDescription)"
+                }
             }
-            self.agyAuthTerminal = nil
-            self.isAgyAuthRunning = false
         }
     }
 
-    func submitAgyAuthCode(_ code: String) {
-        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let terminal = agyAuthTerminal else { return }
-        agyAuthStatus = "Verifying authorization code..."
+    nonisolated static func extractOAuthURL(from text: String) -> URL? {
+        let patterns = [
+            #"https://accounts\.google\.com/[^\s\r\n"'<>]+"#,
+            #"https://[^\s\r\n"'<>]*(?:oauth|auth|signin|login)[^\s\r\n"'<>]+"#
+        ]
+        for pat in patterns {
+            if let range = text.range(of: pat, options: .regularExpression) {
+                let raw = String(text[range]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;)"))
+                if let url = URL(string: raw) {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func extractOAuthCode(from raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")),
+           let comps = URLComponents(string: trimmed),
+           let codeItem = comps.queryItems?.first(where: { $0.name == "code" })?.value,
+           !codeItem.isEmpty {
+            return codeItem
+        }
+        return trimmed
+    }
+
+    nonisolated static func looksLikeClipboardOAuthCode(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let extracted = extractOAuthCode(from: raw)
+        guard extracted.count >= 16, extracted.count <= 512 else { return nil }
+        if extracted.contains(" ") || extracted.contains("\n") || extracted.contains("\t") {
+            return nil
+        }
+        if extracted.hasPrefix("http://") || extracted.hasPrefix("https://") {
+            return nil
+        }
+        // Google OAuth authorization codes commonly start with "4/" or contain URL-safe token chars
+        if extracted.hasPrefix("4/") {
+            return extracted
+        }
+        return nil
+    }
+
+    func submitAgyAuthCode(_ rawCode: String) {
+        let code = Self.extractOAuthCode(from: rawCode)
+        guard !code.isEmpty, let terminal = agyAuthTerminal else { return }
+        agyAuthStatus = "Verifying authorization code with Google..."
         Task.detached {
-            await terminal.write(Data((trimmed + "\r").utf8))
+            await terminal.write(Data((code + "\r").utf8))
         }
     }
 
@@ -354,6 +633,188 @@ final class AntigravityAgentEngine: ObservableObject {
         isAgyAuthRunning = false
     }
 
+    func fetchAgyModels(system: LinuxSystem) async {
+        guard system.state == .running else { return }
+        let cmd = """
+        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:/run/host-bin:$PATH"
+        export AGY_CLI_DISABLE_AUTO_UPDATE=true
+        if command -v agy >/dev/null 2>&1; then
+            echo "__AGY_MODELS_BEGIN__"
+            TERM=dumb NO_COLOR=1 agy models 2>&1 || true
+            echo "__AGY_MODELS_END__"
+        fi
+        """
+        let raw = await runInUbuntu(cmd, system: system, timeoutSeconds: 25)
+        let clean = Self.stripANSI(raw).replacingOccurrences(of: "\r", with: "")
+        guard let b = clean.range(of: "__AGY_MODELS_BEGIN__"),
+              let e = clean.range(of: "__AGY_MODELS_END__"),
+              b.upperBound < e.lowerBound else {
+            return
+        }
+        let body = String(clean[b.upperBound..<e.lowerBound])
+        let parsed = Self.parseAgyModelsOutput(body)
+
+        var merged: [String] = ["agy-default"]
+        for m in parsed where !merged.contains(m) {
+            merged.append(m)
+        }
+        for fallback in AGAIProvider.antigravityCLI.defaultModels where !merged.contains(fallback) {
+            merged.append(fallback)
+        }
+        if !selectedModel.isEmpty, selectedProvider == .antigravityCLI, !merged.contains(selectedModel) {
+            merged.insert(selectedModel, at: 1)
+        }
+        providerModels[.antigravityCLI] = merged
+        if selectedProvider == .antigravityCLI {
+            availableModels = merged
+        }
+    }
+
+    nonisolated static func parseAgyModelsOutput(_ output: String) -> [String] {
+        var results: [String] = []
+        let slugRegex = try? NSRegularExpression(
+            pattern: #"\b(?:gemini-[a-z0-9.\-]+|claude-[a-z0-9.\-]+|gemma-[a-z0-9.\-]+|gpt-[a-z0-9.\-]+)\b"#,
+            options: [.caseInsensitive]
+        )
+        let orchRegex = try? NSRegularExpression(
+            pattern: #"Orchestrator(?:\s*\([A-Za-z0-9 \-]+\))?"#,
+            options: []
+        )
+
+        for rawLine in output.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let lower = line.lowercased()
+            if lower.contains("error:") || lower.contains("not signed in") || lower.contains("authentication") {
+                continue
+            }
+            let nsRange = NSRange(line.startIndex..., in: line)
+            if let slugRegex {
+                for match in slugRegex.matches(in: line, range: nsRange) {
+                    if let r = Range(match.range, in: line) {
+                        let token = String(line[r])
+                        if !results.contains(token) {
+                            results.append(token)
+                        }
+                    }
+                }
+            }
+            if let orchRegex {
+                for match in orchRegex.matches(in: line, range: nsRange) {
+                    if let r = Range(match.range, in: line) {
+                        let token = String(line[r]).trimmingCharacters(in: .whitespaces)
+                        if !results.contains(token) {
+                            results.append(token)
+                        }
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    // MARK: - PocketTheos (Dedicated Low-RAM iOS ARM64 Theos Environment)
+
+    func refreshPocketTheosStatus(system: LinuxSystem) async {
+        guard system.state == .running else { return }
+        let cmd = """
+        export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+        THEOS_DIR="${THEOS:-$HOME/theos}"
+        echo "__THEOS_STATUS_BEGIN__"
+        if [ -x "$THEOS_DIR/toolchain/linux/iphone/bin/clang" ] && [ -x "$THEOS_DIR/toolchain/linux/iphone/bin/ldid" ] && [ -d "$THEOS_DIR/sdks" ]; then
+            SDKS=$(ls -1 "$THEOS_DIR/sdks" 2>/dev/null | grep '\.sdk$' | tr '\\n' ' ')
+            echo "INSTALLED:1"
+            echo "SDKS:$SDKS"
+        else
+            echo "INSTALLED:0"
+        fi
+        echo "__THEOS_STATUS_END__"
+        """
+        let raw = await runInUbuntu(cmd, system: system, timeoutSeconds: 15)
+        let clean = Self.stripANSI(raw).replacingOccurrences(of: "\r", with: "")
+        guard let b = clean.range(of: "__THEOS_STATUS_BEGIN__"),
+              let e = clean.range(of: "__THEOS_STATUS_END__"),
+              b.upperBound < e.lowerBound else {
+            return
+        }
+        let block = String(clean[b.upperBound..<e.lowerBound])
+        if block.contains("INSTALLED:1") {
+            isTheosInstalled = true
+            let sdksLine = block.components(separatedBy: "\n").first(where: { $0.hasPrefix("SDKS:") }) ?? ""
+            let sdks = String(sdksLine.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            theosStatusSummary = sdks.isEmpty ? "Installed ($HOME/theos)" : "Ready • \(sdks)"
+        } else {
+            isTheosInstalled = false
+            theosStatusSummary = "Not installed (Low-RAM PocketTheos ready)"
+        }
+    }
+
+    func installPocketTheos(sdkVersion: String = "16.5", system: LinuxSystem) async {
+        guard !isInstallingTheos else { return }
+        guard system.state == .running else {
+            theosInstallLog = "Ubuntu VM is not running yet. Boot Ubuntu first."
+            return
+        }
+        isInstallingTheos = true
+        theosInstallLog = "[PocketTheos] Starting low-RAM iOS toolchain & SDK installation (iOS \(sdkVersion) SDK)...\n"
+        defer {
+            isInstallingTheos = false
+            system.reclaimMemory()
+        }
+
+        let targetUser = system.activeDefaultUser
+        let script = Self.buildPocketTheosInstallScript(targetUser: targetUser, sdkVersion: sdkVersion)
+
+        do {
+            let handle = try await system.openSession(columns: 160, rows: 32, user: "root", command: script)
+            let terminal = handle.terminal
+            let process = handle.process
+
+            let reclaimLoop = Task { @MainActor in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard !Task.isCancelled else { break }
+                    system.reclaimMemory()
+                }
+            }
+
+            let reader = Task.detached { [weak self] in
+                while let data = await terminal.read() {
+                    guard let chunk = String(data: data, encoding: .utf8) else { continue }
+                    let cleaned = Self.stripANSI(chunk).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.theosInstallLog += cleaned
+                        if self.theosInstallLog.count > 24000 {
+                            self.theosInstallLog = String(self.theosInstallLog.suffix(18000))
+                        }
+                    }
+                }
+            }
+
+            _ = await process.termination
+            reclaimLoop.cancel()
+            terminal.close()
+            await reader.value
+            await refreshPocketTheosStatus(system: system)
+        } catch {
+            theosInstallLog += "\n[Error] \(error.localizedDescription)\n"
+        }
+    }
+
+    func runPocketTheosDoctor(system: LinuxSystem) async {
+        guard !isInstallingTheos, system.state == .running else { return }
+        isInstallingTheos = true
+        theosInstallLog = "[PocketTheos] Running toolchain & Mach-O arm64 dylib smoke test...\n"
+        defer {
+            isInstallingTheos = false
+            system.reclaimMemory()
+        }
+        let out = await runInUbuntu("export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; pocket-theos doctor", system: system, timeoutSeconds: 120)
+        theosInstallLog += Self.stripANSI(out)
+        await refreshPocketTheosStatus(system: system)
+    }
+
     func setupAndStartOpenCode(system: LinuxSystem) async -> String {
         let cmd = """
         export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
@@ -362,19 +823,19 @@ final class AntigravityAgentEngine: ObservableObject {
         fi
         export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
         if ! pgrep -f "opencode serve" >/dev/null 2>&1; then
-            nohup opencode serve --port 4096 --hostname 0.0.0.0 >/tmp/opencode.log 2>&1 &
+            nohup opencode serve --port 4096 --hostname 0.0.0.0 >/var/tmp/opencode.log 2>&1 &
             sleep 2
         fi
-        pgrep -af "opencode serve" || tail -n 10 /tmp/opencode.log
+        pgrep -af "opencode serve" || tail -n 10 /var/tmp/opencode.log
         """
         let output = await runInUbuntu(cmd, system: system)
         system.network.setForwarding(LinuxPort(.tcp, 4096), enabled: true)
-        await fetchOpenCodeModels()
+        await fetchOpenCodeModels(baseOverride: baseURL(for: .opencode))
         return output
     }
 
-    private func fetchOpenCodeModels() async {
-        let base = Self.normalizedBaseURL(customBaseURL)
+    private func fetchOpenCodeModels(baseOverride: String? = nil) async {
+        let base = Self.normalizedBaseURL(baseOverride ?? customBaseURL)
         guard let url = URL(string: "\(base)/provider") else { return }
         do {
             let (data, resp) = try await URLSession.shared.data(from: url)
@@ -390,9 +851,12 @@ final class AntigravityAgentEngine: ObservableObject {
                 }
             }
             if !found.isEmpty {
-                availableModels = found
-                if !found.contains(selectedModel), let first = found.first {
-                    selectModel(first)
+                providerModels[.opencode] = found
+                if selectedProvider == .opencode {
+                    availableModels = found
+                    if !found.contains(selectedModel), let first = found.first {
+                        selectModel(first, for: .opencode)
+                    }
                 }
             }
         } catch {
@@ -400,8 +864,10 @@ final class AntigravityAgentEngine: ObservableObject {
         }
     }
 
-    private func fetchGeminiModels() async {
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(apiKey)") else {
+    private func fetchGeminiModels(key: String? = nil) async {
+        let activeKey = key ?? apiKey
+        guard !activeKey.isEmpty,
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(activeKey)") else {
             return
         }
         do {
@@ -422,11 +888,14 @@ final class AntigravityAgentEngine: ObservableObject {
                 return name
             }
             if !fetched.isEmpty {
-                availableModels = fetched
-                if !fetched.contains(selectedModel) {
-                    let preferred = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
-                    let chosen = preferred.first(where: { fetched.contains($0) }) ?? fetched.first!
-                    selectModel(chosen)
+                providerModels[.gemini] = fetched
+                if selectedProvider == .gemini {
+                    availableModels = fetched
+                    if !fetched.contains(selectedModel) {
+                        let preferred = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+                        let chosen = preferred.first(where: { fetched.contains($0) }) ?? fetched.first!
+                        selectModel(chosen, for: .gemini)
+                    }
                 }
             }
         } catch {
@@ -434,11 +903,11 @@ final class AntigravityAgentEngine: ObservableObject {
         }
     }
 
-    private func fetchOpenAIModels() async {
-        let base = Self.normalizedBaseURL(customBaseURL)
-        guard let url = URL(string: "\(base)/models") else { return }
+    private func fetchOpenAIModels(provider: AGAIProvider, key: String, baseOverride: String) async {
+        let base = Self.normalizedBaseURL(baseOverride)
+        guard !key.isEmpty, let url = URL(string: "\(base)/models") else { return }
         var req = URLRequest(url: url, timeoutInterval: 20)
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
 
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -453,9 +922,12 @@ final class AntigravityAgentEngine: ObservableObject {
                 }
                 .sorted()
             if !fetched.isEmpty {
-                availableModels = fetched
-                if !fetched.contains(selectedModel) {
-                    selectModel(fetched.first!)
+                providerModels[provider] = fetched
+                if selectedProvider == provider {
+                    availableModels = fetched
+                    if !fetched.contains(selectedModel) {
+                        selectModel(fetched.first!, for: provider)
+                    }
                 }
             }
         } catch {
@@ -974,10 +1446,24 @@ final class AntigravityAgentEngine: ObservableObject {
         guard system.state == .running else {
             return "[Ubuntu VM is not running yet. Switch to the Terminal tab to wait for boot.]"
         }
+        let wrappedCommand = """
+        mkdir -p -m 1777 /var/tmp /var/tmp/theos-tmp 2>/dev/null || true
+        export TMPDIR=/var/tmp TEMP=/var/tmp TMP=/var/tmp
+        export THEOS="${THEOS:-$HOME/theos}"
+        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:/run/host-bin:$THEOS/bin:$PATH"
+        \(command)
+        """
         do {
-            let handle = try await system.openSession(columns: 120, rows: 30, command: command)
+            let handle = try await system.openSession(columns: 160, rows: 30, command: wrappedCommand)
             let terminal = handle.terminal
             let process = handle.process
+            let reclaimLoop = Task { @MainActor in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    guard !Task.isCancelled else { break }
+                    system.reclaimMemory()
+                }
+            }
             let reader = Task.detached {
                 var collected = Data()
                 while let data = await terminal.read() {
@@ -1001,8 +1487,10 @@ final class AntigravityAgentEngine: ObservableObject {
                 if case let .signaled(sig) = termination, sig.rawValue == 9 { return true }
                 return false
             }()
+            reclaimLoop.cancel()
             timeoutTask.cancel()
             terminal.close()
+            system.reclaimMemory()
             let rawOutput = await reader.value
             let output = Self.clipToolOutput(rawOutput, limit: 12_000)
             if !output.isEmpty {
@@ -1020,6 +1508,10 @@ final class AntigravityAgentEngine: ObservableObject {
         } catch {
             return "[Exec Error] \(error.localizedDescription)"
         }
+    }
+
+    private nonisolated static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private static func clipToolOutput(_ text: String, limit: Int) -> String {
@@ -1102,9 +1594,10 @@ final class AntigravityAgentEngine: ObservableObject {
     ) async throws -> String {
         var imagePaths: [String] = []
         if !attachedImages.isEmpty, let fs = system.guestFileSystem {
+            try? await fs.createDirectory("/var/tmp", permissions: 0o777, withIntermediateDirectories: true)
             let stamp = Int(Date().timeIntervalSince1970)
             for (idx, data) in attachedImages.enumerated() {
-                let path = "/tmp/agy_img_\(stamp)_\(idx).jpg"
+                let path = "/var/tmp/agy_img_\(stamp)_\(idx).jpg"
                 if (try? await fs.writeFile(path, contents: data, permissions: 0o644)) != nil {
                     imagePaths.append(path)
                 }
@@ -1125,20 +1618,33 @@ final class AntigravityAgentEngine: ObservableObject {
         }
         fullPrompt += "User:\n\(prompt)"
 
-        let cleanupPaths = imagePaths.map { "'\($0)'" }.joined(separator: " ")
+        let trimmedModel = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelFlag: String
+        if trimmedModel.isEmpty || trimmedModel == "agy-default" {
+            modelFlag = ""
+        } else {
+            modelFlag = "--model \(Self.shellQuote(trimmedModel))"
+        }
+
+        let keyExport: String
+        if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            keyExport = "export GEMINI_API_KEY=\(Self.shellQuote(apiKey.trimmingCharacters(in: .whitespacesAndNewlines)))"
+        } else {
+            keyExport = ""
+        }
+
+        let cleanupPaths = imagePaths.map { Self.shellQuote($0) }.joined(separator: " ")
         let b64 = Data(fullPrompt.utf8).base64EncodedString()
         let cmd = """
-        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
-        if ! command -v agy >/dev/null 2>&1; then
-            curl -fsSL https://antigravity.google/cli/install.sh | bash
-        fi
-        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
-        printf '%s' '\(b64)' | base64 -d > /tmp/agy_prompt.txt
+        \(Self.ensureAgyBootstrapScript)
+        \(keyExport)
+        PROMPT_FILE="/var/tmp/agy_prompt_$$.txt"
+        printf '%s' '\(b64)' | base64 -d > "$PROMPT_FILE"
         echo "__AGY_BEGIN__"
-        TERM=dumb agy -p "$(cat /tmp/agy_prompt.txt)" --output-format text < /dev/null
+        AGY_CLI_DISABLE_AUTO_UPDATE=true TERM=dumb NO_COLOR=1 agy -p "$(cat "$PROMPT_FILE")" \(modelFlag) --dangerously-skip-permissions --output-format text < /dev/null
         echo ""
         echo "__AGY_END__"
-        rm -f /tmp/agy_prompt.txt \(cleanupPaths)
+        rm -f "$PROMPT_FILE" \(cleanupPaths)
         """
         let raw = await runInUbuntu(cmd, system: system, timeoutSeconds: 600)
         var cleaned = Self.stripANSI(raw).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
@@ -1152,7 +1658,7 @@ final class AntigravityAgentEngine: ObservableObject {
             .replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty {
-            throw NSError(domain: "AntigravityCLI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Empty output from agy. Make sure you signed in via Key -> Antigravity CLI -> Sign in with Google (Pro)."])
+            throw NSError(domain: "AntigravityCLI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Empty output from agy. Open Key -> Antigravity CLI -> Sign in with Google (Pro), or pick another Model AI."])
         }
         return cleaned
     }
@@ -1163,6 +1669,480 @@ final class AntigravityAgentEngine: ObservableObject {
             with: "",
             options: .regularExpression
         )
+    }
+
+    // MARK: - PocketTheos Builder Script
+
+    private nonisolated static func buildPocketTheosInstallScript(targetUser: String, sdkVersion: String) -> String {
+        let safeUser = shellQuote(targetUser.isEmpty ? "root" : targetUser)
+        let safeSDK = ["16.5", "15.6", "14.5"].contains(sdkVersion) ? sdkVersion : "16.5"
+        return #"""
+        set -eu
+        TARGET_USER=\#(safeUser)
+        SDK_VER='\#(safeSDK)'
+
+        drop_mem() {
+            sync 2>/dev/null || true
+            echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+        }
+
+        echo "==> [1/6] Configuring disk-backed /var/tmp & memory guard..."
+        rm -rf /tmp/theos* /tmp/swipterm-theos* /tmp/swift* 2>/dev/null || true
+        mkdir -p -m 1777 /var/tmp /var/tmp/theos-tmp
+        export TMPDIR=/var/tmp TEMP=/var/tmp TMP=/var/tmp
+        export DEBIAN_FRONTEND=noninteractive
+        export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/host-bin:$PATH"
+
+        USER_HOME=$(grep "^${TARGET_USER}:" /etc/passwd 2>/dev/null | cut -d: -f6 || true)
+        if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
+            USER_HOME="/root"
+            TARGET_USER="root"
+        fi
+        TARGET_GROUP=$(id -gn "$TARGET_USER" 2>/dev/null || echo "$TARGET_USER")
+        THEOS_DIR="$USER_HOME/theos"
+        WORK_DIR="/var/tmp/pocket-theos-work"
+        rm -rf "$WORK_DIR"
+        mkdir -p "$WORK_DIR" "$THEOS_DIR"
+        drop_mem
+
+        SWAP_TOTAL=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        if [ "${SWAP_TOTAL:-0}" -eq 0 ] && [ ! -f /var/tmp/pocket.swap ]; then
+            if dd if=/dev/zero of=/var/tmp/pocket.swap bs=1M count=512 status=none 2>/dev/null; then
+                chmod 0600 /var/tmp/pocket.swap
+                if mkswap /var/tmp/pocket.swap >/dev/null 2>&1 && swapon /var/tmp/pocket.swap >/dev/null 2>&1; then
+                    echo "    Enabled 512MB disk swap (/var/tmp/pocket.swap)."
+                else
+                    rm -f /var/tmp/pocket.swap
+                fi
+            fi
+        fi
+
+        echo "==> [2/6] Installing modular ARM64 LLVM/Clang + ld64.lld (staged low-RAM apt)..."
+        APT_OPTS="-y --no-install-recommends -o APT::Cache-Start=8388608 -o Acquire::Languages=none -o Dpkg::Use-Pty=0"
+        apt-get update -o Acquire::Languages=none
+        drop_mem
+        apt-get install $APT_OPTS ca-certificates curl perl make fakeroot dpkg dpkg-dev xz-utils zstd unzip file
+        apt-get clean
+        drop_mem
+        apt-get install $APT_OPTS clang lld llvm
+        apt-get clean
+        rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
+        drop_mem
+
+        fetch_stream_tgz() {
+            url="$1"
+            dest="$2"
+            mkdir -p "$dest"
+            if command -v swipterm-fetch >/dev/null 2>&1; then
+                swipterm-fetch --decompress "$url" | tar -xf - --strip-components=1 -C "$dest"
+            else
+                curl -fsSL "$url" | gzip -dc | tar -xf - --strip-components=1 -C "$dest"
+            fi
+            drop_mem
+        }
+
+        echo "==> [3/6] Streaming Theos core & Logos/NIC modules (zero git index-pack RAM)..."
+        fetch_stream_tgz "https://codeload.github.com/theos/theos/tar.gz/refs/heads/master" "$THEOS_DIR"
+        fetch_stream_tgz "https://codeload.github.com/theos/dm.pl/tar.gz/refs/heads/master" "$THEOS_DIR/vendor/dm.pl"
+        fetch_stream_tgz "https://codeload.github.com/theos/headers/tar.gz/refs/heads/master" "$THEOS_DIR/vendor/include"
+        fetch_stream_tgz "https://codeload.github.com/theos/lib/tar.gz/refs/heads/master" "$THEOS_DIR/vendor/lib"
+        fetch_stream_tgz "https://codeload.github.com/theos/logos/tar.gz/refs/heads/master" "$THEOS_DIR/vendor/logos"
+        fetch_stream_tgz "https://codeload.github.com/theos/nic/tar.gz/refs/heads/master" "$THEOS_DIR/vendor/nic"
+        fetch_stream_tgz "https://codeload.github.com/theos/templates/tar.gz/refs/heads/master" "$THEOS_DIR/vendor/templates"
+
+        echo "==> [4/6] Building PocketTheos Darwin ARM64 Mach-O cross-driver & ldid..."
+        REAL_CLANG=$(command -v clang)
+        REAL_CLANGXX=$(command -v clang++)
+        REAL_LLD=$(command -v ld64.lld || ls /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null | tail -n 1)
+        if [ -z "$REAL_LLD" ]; then
+            echo "ERROR: ld64.lld not found!"
+            exit 1
+        fi
+        LLVM_BIN_DIR=$(dirname "$REAL_LLD")
+        find_llvm_tool() {
+            command -v "$1" 2>/dev/null || ([ -x "$LLVM_BIN_DIR/$1" ] && echo "$LLVM_BIN_DIR/$1") || ls /usr/lib/llvm-*/bin/"$1" 2>/dev/null | tail -n 1 || true
+        }
+
+        REAL_AR=$(find_llvm_tool llvm-ar)
+        REAL_RANLIB=$(find_llvm_tool llvm-ranlib)
+        REAL_LIPO=$(find_llvm_tool llvm-lipo)
+        REAL_STRIP=$(find_llvm_tool llvm-strip)
+        REAL_NM=$(find_llvm_tool llvm-nm)
+        REAL_OBJDUMP=$(find_llvm_tool llvm-objdump)
+        REAL_OTOOL=$(find_llvm_tool llvm-otool)
+        REAL_INSTALL_NAME=$(find_llvm_tool llvm-install-name-tool)
+        REAL_LIBTOOL=$(find_llvm_tool llvm-libtool-darwin)
+
+        HOST_RES=$("$REAL_CLANG" -print-resource-dir)
+        CUSTOM_RES="$THEOS_DIR/toolchain/clang-resource"
+        rm -rf "$CUSTOM_RES"
+        mkdir -p "$CUSTOM_RES/lib/darwin"
+        ln -sfn "$HOST_RES/include" "$CUSTOM_RES/include"
+
+        cat > "$WORK_DIR/darwin_rt.c" <<'CEOF'
+        typedef unsigned int uint32_t;
+        typedef int int32_t;
+        typedef unsigned long size_t;
+
+        extern void *dlsym(void *handle, const char *symbol);
+        #define RTLD_DEFAULT ((void *)-2)
+
+        typedef void (*icache_fn)(void *, size_t);
+        void __clear_cache(void *start, void *end) {
+            icache_fn fn = (icache_fn)dlsym(RTLD_DEFAULT, "sys_icache_invalidate");
+            if (fn && end > start) {
+                fn(start, (size_t)((char *)end - (char *)start));
+            }
+        }
+
+        typedef struct {
+            uint32_t platform;
+            uint32_t version;
+        } dyld_build_version_t;
+
+        typedef int (*avail_fn)(uint32_t count, dyld_build_version_t versions[]);
+
+        int32_t __isPlatformVersionAtLeast(uint32_t platform, uint32_t major, uint32_t minor, uint32_t subminor) {
+            avail_fn fn = (avail_fn)dlsym(RTLD_DEFAULT, "_availability_version_check");
+            if (fn) {
+                uint32_t packed = ((major & 0xffffu) << 16) | ((minor & 0xffu) << 8) | (subminor & 0xffu);
+                dyld_build_version_t v = { platform, packed };
+                return fn(1, &v) ? 1 : 0;
+            }
+            return major <= 15 ? 1 : 0;
+        }
+
+        int32_t __isOSVersionAtLeast(int32_t major, int32_t minor, int32_t subminor) {
+            return __isPlatformVersionAtLeast(2u, (uint32_t)major, (uint32_t)minor, (uint32_t)subminor);
+        }
+        CEOF
+
+        "$REAL_CLANG" -target arm64-apple-ios12.0 -ffreestanding -fno-builtin -fno-stack-protector -O2 -c "$WORK_DIR/darwin_rt.c" -o "$WORK_DIR/rt_arm64.o"
+        "$REAL_CLANG" -target arm64e-apple-ios14.0 -ffreestanding -fno-builtin -fno-stack-protector -O2 -c "$WORK_DIR/darwin_rt.c" -o "$WORK_DIR/rt_arm64e.o"
+        "$REAL_AR" rcs "$WORK_DIR/librt_arm64.a" "$WORK_DIR/rt_arm64.o"
+        "$REAL_AR" rcs "$WORK_DIR/librt_arm64e.a" "$WORK_DIR/rt_arm64e.o"
+        if [ -n "$REAL_LIPO" ]; then
+            "$REAL_LIPO" -create "$WORK_DIR/librt_arm64.a" "$WORK_DIR/librt_arm64e.a" -output "$CUSTOM_RES/lib/darwin/libclang_rt.ios.a"
+        else
+            cp "$WORK_DIR/librt_arm64.a" "$CUSTOM_RES/lib/darwin/libclang_rt.ios.a"
+        fi
+        cp "$CUSTOM_RES/lib/darwin/libclang_rt.ios.a" "$CUSTOM_RES/lib/darwin/libclang_rt.osx.a"
+
+        TBIN="$THEOS_DIR/toolchain/linux/iphone/bin"
+        mkdir -p "$TBIN"
+
+        write_cc_wrapper() {
+            out_bin="$1"
+            real_cc="$2"
+            cat > "$out_bin" <<WEOF
+        #!/bin/sh
+        if [ "\$#" -eq 1 ] && { [ "\$1" = "-dumpversion" ] || [ "\$1" = "--version" ] || [ "\$1" = "-v" ]; }; then
+            exec "$real_cc" "\$@"
+        fi
+        export TMPDIR="\${TMPDIR:-/var/tmp/theos-tmp}"
+        mkdir -p "\$TMPDIR" 2>/dev/null || true
+        THEOS_ROOT="\$(CDPATH= cd -- "\$(dirname -- "\$0")/../../../.." && pwd)"
+        RES_DIR="\$THEOS_ROOT/toolchain/clang-resource"
+        set -- "\$@" __END_ARGS__
+        while [ "\$1" != "__END_ARGS__" ]; do
+            arg="\$1"
+            shift
+            case "\$arg" in
+                -multiply_defined)
+                    if [ "\$1" != "__END_ARGS__" ]; then shift; fi
+                    continue
+                    ;;
+                -Xlinker)
+                    if [ "\$1" = "-multiply_defined" ]; then
+                        shift
+                        if [ "\$1" = "-Xlinker" ]; then shift; fi
+                        if [ "\$1" != "__END_ARGS__" ]; then shift; fi
+                        continue
+                    fi
+                    ;;
+            esac
+            set -- "\$@" "\$arg"
+        done
+        shift
+        exec "$real_cc" --ld-path="$REAL_LLD" -resource-dir "\$RES_DIR" -Wno-unused-command-line-argument "\$@"
+        WEOF
+            chmod 0755 "$out_bin"
+        }
+
+        write_cc_wrapper "$TBIN/clang" "$REAL_CLANG"
+        write_cc_wrapper "$TBIN/clang++" "$REAL_CLANGXX"
+        ln -sfn "$REAL_LLD" "$TBIN/ld"
+        [ -n "$REAL_AR" ] && ln -sfn "$REAL_AR" "$TBIN/ar"
+        [ -n "$REAL_RANLIB" ] && ln -sfn "$REAL_RANLIB" "$TBIN/ranlib"
+        [ -n "$REAL_LIPO" ] && ln -sfn "$REAL_LIPO" "$TBIN/lipo"
+        [ -n "$REAL_NM" ] && ln -sfn "$REAL_NM" "$TBIN/nm"
+        [ -n "$REAL_OBJDUMP" ] && ln -sfn "$REAL_OBJDUMP" "$TBIN/objdump"
+        [ -n "$REAL_OTOOL" ] && ln -sfn "$REAL_OTOOL" "$TBIN/otool"
+        [ -n "$REAL_INSTALL_NAME" ] && ln -sfn "$REAL_INSTALL_NAME" "$TBIN/install_name_tool"
+        if [ -n "$REAL_LIBTOOL" ]; then
+            ln -sfn "$REAL_LIBTOOL" "$TBIN/libtool"
+        elif [ -n "$REAL_AR" ]; then
+            ln -sfn "$REAL_AR" "$TBIN/libtool"
+        fi
+
+        cat > "$TBIN/strip" <<SEOF
+        #!/bin/sh
+        if [ -x "$REAL_STRIP" ]; then
+            "$REAL_STRIP" "\$@" 2>/dev/null && exit 0
+        fi
+        exit 0
+        SEOF
+        chmod 0755 "$TBIN/strip"
+
+        LDID_URL="https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_aarch64"
+        if command -v swipterm-fetch >/dev/null 2>&1; then
+            swipterm-fetch "$LDID_URL" > "$TBIN/ldid"
+        else
+            curl -fsSL "$LDID_URL" -o "$TBIN/ldid"
+        fi
+        chmod 0755 "$TBIN/ldid"
+        ln -sfn "$TBIN/ldid" /usr/local/bin/ldid
+        drop_mem
+
+        echo "==> [5/6] Streaming iPhoneOS${SDK_VER}.sdk (host zero-RAM decompression)..."
+        mkdir -p "$THEOS_DIR/sdks"
+        SDK_URL="https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS${SDK_VER}.sdk.tar.xz"
+        rm -rf "$THEOS_DIR/sdks/iPhoneOS${SDK_VER}.sdk"
+        if command -v swipterm-fetch >/dev/null 2>&1; then
+            swipterm-fetch --decompress "$SDK_URL" | tar -xf - -C "$THEOS_DIR/sdks"
+        else
+            curl -fsSL "$SDK_URL" -o "$WORK_DIR/sdk.tar.xz"
+            xz -dc --memlimit-decompress=48MiB "$WORK_DIR/sdk.tar.xz" | tar -xf - -C "$THEOS_DIR/sdks"
+            rm -f "$WORK_DIR/sdk.tar.xz"
+        fi
+        ln -sfn "$THEOS_DIR/sdks/iPhoneOS${SDK_VER}.sdk" "$THEOS_DIR/sdks/iPhoneOS.sdk"
+        drop_mem
+
+        mkdir -p /etc/profile.d
+        cat > /etc/profile.d/pocket-theos.sh <<PEOF
+        export THEOS="$THEOS_DIR"
+        export TMPDIR="\${TMPDIR:-/var/tmp/theos-tmp}"
+        export _THEOS_DEB_PACKAGE_COMPRESSION_FORMAT=gzip
+        case ":\$PATH:" in
+            *":$THEOS_DIR/bin:"*) ;;
+            *) export PATH="$THEOS_DIR/bin:\$PATH" ;;
+        esac
+        PEOF
+        chmod 0755 /etc/profile.d/pocket-theos.sh
+
+        for rc in "$USER_HOME/.bashrc" "$USER_HOME/.profile"; do
+            touch "$rc"
+            if ! grep -q "pocket-theos.sh" "$rc" 2>/dev/null; then
+                printf '\n[ -r /etc/profile.d/pocket-theos.sh ] && . /etc/profile.d/pocket-theos.sh\n' >> "$rc"
+            fi
+        done
+
+        cat > /usr/local/bin/pocket-theos <<'PTEOF'
+        #!/bin/sh
+        set -eu
+        [ -r /etc/profile.d/pocket-theos.sh ] && . /etc/profile.d/pocket-theos.sh
+        export THEOS="${THEOS:-$HOME/theos}"
+        export TMPDIR="/var/tmp/theos-tmp"
+        export TEMP="/var/tmp/theos-tmp"
+        export TMP="/var/tmp/theos-tmp"
+        export _THEOS_DEB_PACKAGE_COMPRESSION_FORMAT=gzip
+        mkdir -p "$TMPDIR" 2>/dev/null || true
+
+        drop_caches_safe() {
+            sync 2>/dev/null || true
+            if [ "$(id -u)" -eq 0 ]; then
+                echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+            fi
+        }
+
+        cmd="${1:-help}"
+        shift || true
+
+        case "$cmd" in
+            doctor)
+                echo "[PocketTheos Doctor]"
+                echo "  THEOS   : $THEOS"
+                echo "  TMPDIR  : $TMPDIR (disk-backed)"
+                MEM_AVAIL=$(awk '/^MemAvailable:/ {printf "%.0f MB", $2/1024}' /proc/meminfo 2>/dev/null || echo "unknown")
+                echo "  RAM Free: $MEM_AVAIL"
+                SDK_PATH=$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk 2>/dev/null | head -n 1 || true)
+                if [ -z "$SDK_PATH" ]; then
+                    echo "  ERROR: No iPhoneOS.sdk found in $THEOS/sdks"
+                    exit 1
+                fi
+                echo "  SDK     : $(basename "$SDK_PATH")"
+                TEST_DIR="/var/tmp/theos-tmp/doctor_$$"
+                mkdir -p "$TEST_DIR"
+                cat > "$TEST_DIR/smoke.m" <<'MEOF'
+        #import <Foundation/Foundation.h>
+        __attribute__((constructor)) static void pocket_init(void) {
+            if (@available(iOS 14.0, *)) {
+                @autoreleasepool { NSLog(@"[PocketTheos] Ready"); }
+            }
+        }
+        MEOF
+                "$THEOS/toolchain/linux/iphone/bin/clang" \
+                    -target arm64-apple-ios14.0 \
+                    -isysroot "$SDK_PATH" \
+                    -dynamiclib -fobjc-arc \
+                    -framework Foundation \
+                    "$TEST_DIR/smoke.m" -o "$TEST_DIR/libsmoke.dylib"
+                "$THEOS/toolchain/linux/iphone/bin/ldid" -S "$TEST_DIR/libsmoke.dylib"
+                FILE_INFO=$(file "$TEST_DIR/libsmoke.dylib")
+                rm -rf "$TEST_DIR"
+                drop_caches_safe
+                echo "  Mach-O  : $FILE_INFO"
+                echo "  Result  : OK (arm64 Mach-O .dylib compiled, linked via ld64.lld, signed via ldid)"
+                ;;
+
+            new)
+                KIND="${1:-tweak}"
+                NAME="${2:-MyPocketTweak}"
+                BUNDLE="${3:-com.apple.springboard}"
+                SCHEME="${4:-rootless}"
+                DEST="./$NAME"
+                mkdir -p "$DEST"
+                SDK_NUM=$(ls -1 "$THEOS/sdks" 2>/dev/null | sed -n 's/^iPhoneOS\([0-9.]*\)\.sdk$/\1/p' | sort -V | tail -n 1)
+                SDK_NUM="${SDK_NUM:-16.5}"
+                SCHEME_LINE=""
+                ARCH_VAL="arm64"
+                if [ "$KIND" = "jailed" ]; then
+                    SCHEME_LINE="# Jailed IPA injection dylib (ESign / Feather / Sideloadly)"
+                elif [ "$SCHEME" = "rootless" ]; then
+                    SCHEME_LINE="THEOS_PACKAGE_SCHEME = rootless"
+                fi
+
+                if [ "$KIND" = "tool" ]; then
+                    cat > "$DEST/Makefile" <<EOF
+        TARGET := iphone:clang:${SDK_NUM}:14.0
+        ARCHS = ${ARCH_VAL}
+        DEBUG = 0
+        MODULES = 0
+        _THEOS_DEB_PACKAGE_COMPRESSION_FORMAT = gzip
+        ${SCHEME_LINE}
+
+        include \$(THEOS)/makefiles/common.mk
+
+        TOOL_NAME = ${NAME}
+        ${NAME}_FILES = main.m
+        ${NAME}_CFLAGS = -fobjc-arc
+
+        include \$(THEOS_MAKE_PATH)/tool.mk
+        EOF
+                    cat > "$DEST/main.m" <<'EOF'
+        #import <Foundation/Foundation.h>
+        #include <stdio.h>
+
+        int main(int argc, char *argv[]) {
+            @autoreleasepool {
+                printf("Hello from PocketTheos ARM64!\n");
+            }
+            return 0;
+        }
+        EOF
+                else
+                    cat > "$DEST/Makefile" <<EOF
+        TARGET := iphone:clang:${SDK_NUM}:14.0
+        ARCHS = ${ARCH_VAL}
+        DEBUG = 0
+        MODULES = 0
+        _THEOS_DEB_PACKAGE_COMPRESSION_FORMAT = gzip
+        ${SCHEME_LINE}
+
+        include \$(THEOS)/makefiles/common.mk
+
+        TWEAK_NAME = ${NAME}
+        ${NAME}_FILES = Tweak.x
+        ${NAME}_CFLAGS = -fobjc-arc
+        ${NAME}_FRAMEWORKS = UIKit Foundation
+
+        include \$(THEOS_MAKE_PATH)/tweak.mk
+        EOF
+                    if [ "$KIND" = "jailed" ]; then
+                        sed -i '/_LIBRARIES/d' "$DEST/Makefile" 2>/dev/null || true
+                        echo "${NAME}_LOGOS_DEFAULT_GENERATOR = internal" >> "$DEST/Makefile"
+                        cat > "$DEST/Tweak.x" <<EOF
+        #import <UIKit/UIKit.h>
+
+        __attribute__((constructor))
+        static void ${NAME}_Entry(void) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                NSLog(@"[${NAME}] Loaded inside %@", [[NSBundle mainBundle] bundleIdentifier]);
+            });
+        }
+        EOF
+                    else
+                        cat > "$DEST/Tweak.x" <<EOF
+        #import <UIKit/UIKit.h>
+
+        %ctor {
+            NSLog(@"[${NAME}] Initialized");
+        }
+        EOF
+                    fi
+                fi
+
+                LOWER_PKG=$(printf '%s' "$NAME" | tr 'A-Z_' 'a-z-')
+                cat > "$DEST/control" <<EOF
+        Package: com.pocket.${LOWER_PKG}
+        Name: ${NAME}
+        Version: 1.0.0
+        Architecture: $( [ "$SCHEME" = "rootless" ] && [ "$KIND" != "jailed" ] && echo "iphoneos-arm64" || echo "iphoneos-arm" )
+        Description: Built with PocketTheos on iOS Ubuntu ARM64
+        Maintainer: PocketTheos
+        Author: PocketTheos
+        Section: Tweaks
+        Depends: $( [ "$KIND" = "jailed" ] && echo "firmware (>= 14.0)" || echo "mobilesubstrate (>= 0.9.5000)" )
+        EOF
+                cat > "$DEST/${NAME}.plist" <<EOF
+        { Filter = { Bundles = ( "${BUNDLE}" ); }; }
+        EOF
+                echo "Created PocketTheos project at $DEST"
+                ;;
+
+            build)
+                DIR="${1:-.}"
+                cd "$DIR"
+                MEM_KB=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 800000)
+                JOBS=1
+                if [ "${MEM_KB:-0}" -gt 1600000 ]; then
+                    JOBS=2
+                fi
+                echo "[PocketTheos] Building in $(pwd) with -j${JOBS} (low-RAM disk TMPDIR, gzip package)..."
+                make package -j"$JOBS" _THEOS_DEB_PACKAGE_COMPRESSION_FORMAT=gzip
+                mkdir -p packages
+                find .theos/obj -name "*.dylib" -exec cp -f {} packages/ \; 2>/dev/null || true
+                drop_caches_safe
+                echo "[PocketTheos] Artifacts in $(pwd)/packages:"
+                ls -lh packages/
+                ;;
+
+            clean-ram)
+                rm -rf /tmp/theos* /var/tmp/theos-tmp/* 2>/dev/null || true
+                drop_caches_safe
+                echo "[PocketTheos] Cleared temporary build buffers."
+                ;;
+
+            *)
+                echo "PocketTheos — Custom Low-RAM Theos for Swipterm iOS Ubuntu ARM64"
+                echo "Usage:"
+                echo "  pocket-theos doctor"
+                echo "  pocket-theos new <tweak|jailed|tool> <Name> [BundleID] [rootless|rootful]"
+                echo "  pocket-theos build [project_dir]"
+                echo "  pocket-theos clean-ram"
+                ;;
+        esac
+        PTEOF
+        chmod 0755 /usr/local/bin/pocket-theos
+
+        rm -rf "$WORK_DIR"
+        chown -R "$TARGET_USER:$TARGET_GROUP" "$THEOS_DIR"
+        drop_mem
+
+        echo "==> [6/6] Verifying PocketTheos installation..."
+        su - "$TARGET_USER" -c "/usr/local/bin/pocket-theos doctor"
+        echo "==> PocketTheos installed cleanly at $THEOS_DIR!"
+        """#
     }
 
     // MARK: - OpenCode Server Transport

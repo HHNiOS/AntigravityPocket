@@ -1,5 +1,6 @@
 import Perception
 import PhotosUI
+import SafariServices
 import SwiftUI
 import SwiptermKit
 import UIKit
@@ -78,6 +79,7 @@ private struct AGAgentView: View {
     @State private var showSessionsSheet = false
     @State private var showWorkspacePicker = false
     @State private var showPhotoPicker = false
+    @State private var showTheosSheet = false
     @State private var pendingImages: [Data] = []
     @State private var showSkillBrowser = false
     @FocusState private var isPromptFocused: Bool
@@ -145,8 +147,19 @@ private struct AGAgentView: View {
             .navigationTitle(agent.currentSessionTitle)
             .navigationBarTitleDisplayMode(.inline)
             .task {
-                if !agent.apiKey.isEmpty {
-                    await agent.fetchAvailableModels()
+                await agent.fetchAvailableModels(system: system)
+                if system.state == .running {
+                    await agent.refreshAgyAuthStatus(system: system)
+                    await agent.refreshPocketTheosStatus(system: system)
+                }
+            }
+            .onChangeCompat(of: system.state) { newState in
+                if newState == .running {
+                    Task {
+                        await agent.refreshAgyAuthStatus(system: system)
+                        await agent.fetchAvailableModels(system: system)
+                        await agent.refreshPocketTheosStatus(system: system)
+                    }
                 }
             }
             .toolbar {
@@ -164,9 +177,24 @@ private struct AGAgentView: View {
                             keyDraft = agent.apiKey
                             showKeySheet = true
                         } label: {
-                            let configured = !agent.selectedProvider.requiresAPIKey || !agent.apiKey.isEmpty
+                            let configured: Bool = {
+                                switch agent.selectedProvider {
+                                case .antigravityCLI:
+                                    return agent.isAgySignedIn || !agent.apiKey.isEmpty
+                                case .opencode:
+                                    return true
+                                default:
+                                    return !agent.apiKey.isEmpty
+                                }
+                            }()
                             Image(systemName: configured ? "key.fill" : "key")
                                 .foregroundColor(configured ? .green : .orange)
+                        }
+                        Button {
+                            showTheosSheet = true
+                        } label: {
+                            Image(systemName: agent.isTheosInstalled ? "hammer.fill" : "hammer")
+                                .foregroundColor(agent.isTheosInstalled ? .cyan : Color(white: 0.8))
                         }
                     }
                 }
@@ -185,19 +213,25 @@ private struct AGAgentView: View {
                     agent: agent,
                     system: system,
                     isPresented: $showKeySheet,
+                    onOpenTheosManager: {
+                        showKeySheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            showTheosSheet = true
+                        }
+                    },
                     onOpenAgyLogin: {
                         showKeySheet = false
-                        agent.saveProviderSettings(provider: .antigravityCLI, key: "", baseURL: "")
+                        agent.saveProviderSettings(provider: .antigravityCLI, key: "", baseURL: "", system: system)
                         let shortcut = TerminalShortcut(
                             name: "Antigravity CLI",
-                            command: "export PATH=\"$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH\"; command -v agy >/dev/null 2>&1 || curl -fsSL https://antigravity.google/cli/install.sh | bash; exec agy"
+                            command: "export PATH=\"$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:/run/host-bin:$PATH\"; command -v agy >/dev/null 2>&1 || curl -fsSL https://antigravity.google/cli/install.sh | bash; exec agy"
                         )
                         sessionManager.addSession(shortcut: shortcut)
                         selectedTab = 2
                     },
                     onOpenOAuthTerminal: {
                         showKeySheet = false
-                        agent.saveProviderSettings(provider: .opencode, key: "", baseURL: AGAIProvider.opencode.defaultBaseURL)
+                        agent.saveProviderSettings(provider: .opencode, key: "", baseURL: AGAIProvider.opencode.defaultBaseURL, system: system)
                         let shortcut = TerminalShortcut(
                             name: "OpenCode OAuth",
                             command: "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:$PATH\"; command -v opencode >/dev/null 2>&1 || curl -fsSL https://opencode.ai/install | bash; exec opencode auth login"
@@ -205,6 +239,15 @@ private struct AGAgentView: View {
                         sessionManager.addSession(shortcut: shortcut)
                         selectedTab = 2
                     }
+                )
+            }
+            .sheet(isPresented: $showTheosSheet) {
+                AGPocketTheosSheet(
+                    agent: agent,
+                    system: system,
+                    sessionManager: sessionManager,
+                    selectedTab: $selectedTab,
+                    isPresented: $showTheosSheet
                 )
             }
             .sheet(isPresented: $showSessionsSheet) {
@@ -463,7 +506,7 @@ private struct AGAgentView: View {
                     Menu("Provider: \(agent.selectedProvider.displayName)") {
                         ForEach(AGAIProvider.allCases) { p in
                             Button {
-                                agent.switchProvider(p)
+                                agent.switchProvider(p, system: system)
                             } label: {
                                 HStack {
                                     Text(p.displayName)
@@ -477,13 +520,28 @@ private struct AGAgentView: View {
 
                     ForEach(agent.availableModels, id: \.self) { m in
                         Button {
-                            agent.selectModel(m)
+                            agent.selectModel(m, system: system)
                         } label: {
                             HStack {
                                 Text(m)
                                 if agent.selectedModel == m { Image(systemName: "checkmark") }
                             }
                         }
+                    }
+
+                    Divider()
+
+                    Button {
+                        Task { await agent.fetchAvailableModels(system: system) }
+                    } label: {
+                        Label("Refresh Model AI List", systemImage: "arrow.clockwise")
+                    }
+
+                    Button {
+                        keyDraft = agent.apiKey
+                        showKeySheet = true
+                    } label: {
+                        Label("Model AI & Provider Settings...", systemImage: "slider.horizontal.3")
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -566,20 +624,52 @@ private struct AGAgentView: View {
 
 }
 
+private struct AGOAuthURLItem: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
+private struct AGOAuthSafariSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let config = SFSafariViewController.Configuration()
+        config.entersReaderIfAvailable = false
+        let vc = SFSafariViewController(url: url, configuration: config)
+        vc.dismissButtonStyle = .done
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
+}
+
 private struct AGProviderSettingsSheet: View {
     @ObservedObject var agent: AntigravityAgentEngine
     let system: LinuxSystem
     @Binding var isPresented: Bool
+    let onOpenTheosManager: () -> Void
     let onOpenAgyLogin: () -> Void
     let onOpenOAuthTerminal: () -> Void
 
     @State private var provider: AGAIProvider = .gemini
     @State private var apiKey = ""
     @State private var baseURL = ""
+    @State private var selectedModelDraft = ""
     @State private var customModel = ""
     @State private var authCodeInput = ""
     @State private var cliStatus = ""
     @State private var isSettingUp = false
+    @State private var isRefreshingModels = false
+    @State private var safariAuthItem: AGOAuthURLItem?
+    @State private var lastAutoSubmittedCode = ""
+
+    private var providerModelChoices: [String] {
+        var list = agent.models(for: provider)
+        if !selectedModelDraft.isEmpty, !list.contains(selectedModelDraft) {
+            list.insert(selectedModelDraft, at: 0)
+        }
+        return list
+    }
 
     var body: some View {
         NavigationStackCompat {
@@ -594,20 +684,58 @@ private struct AGProviderSettingsSheet: View {
                     .onChangeCompat(of: provider) { newProvider in
                         apiKey = agent.apiKey(for: newProvider)
                         baseURL = agent.baseURL(for: newProvider)
+                        selectedModelDraft = agent.savedModel(for: newProvider)
                         customModel = ""
                         cliStatus = ""
+                        Task {
+                            if newProvider == .antigravityCLI {
+                                await agent.refreshAgyAuthStatus(system: system)
+                            }
+                            await agent.fetchAvailableModels(for: newProvider, system: system)
+                            let refreshed = agent.savedModel(for: newProvider)
+                            if !refreshed.isEmpty {
+                                selectedModelDraft = refreshed
+                            }
+                        }
                     }
                 }
 
                 if provider == .antigravityCLI {
                     Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: agent.isAgySignedIn ? "checkmark.seal.fill" : "exclamationmark.circle")
+                                .foregroundColor(agent.isAgySignedIn ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(agent.isAgySignedIn ? "Signed in to Antigravity CLI" : "Not signed in yet")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(.white)
+                                if !agent.agyAccountSummary.isEmpty {
+                                    Text(agent.agyAccountSummary)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            Spacer()
+                            Button {
+                                Task { await agent.refreshAgyAuthStatus(system: system) }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption)
+                            }
+                        }
+
                         Button {
                             authCodeInput = ""
-                            agent.startAgyInAppLogin(system: system)
+                            lastAutoSubmittedCode = ""
+                            agent.startAgyInAppLogin(system: system, forceSwitchAccount: agent.isAgySignedIn)
                         } label: {
                             HStack {
-                                Label("Sign in with Google (Pro)", systemImage: "person.badge.key.fill")
-                                    .foregroundColor(.white)
+                                Label(
+                                    agent.isAgySignedIn ? "Switch Google Account (Pro)" : "1-Tap Sign in with Google (Pro)",
+                                    systemImage: "person.badge.key.fill"
+                                )
+                                .foregroundColor(.white)
                                 Spacer()
                                 if agent.isAgyAuthRunning { ProgressView() }
                             }
@@ -615,28 +743,55 @@ private struct AGProviderSettingsSheet: View {
 
                         if let authURL = agent.agyAuthURL {
                             Button {
-                                UIApplication.shared.open(authURL)
+                                safariAuthItem = AGOAuthURLItem(url: authURL)
                             } label: {
-                                Label("Open Google Login in Safari", systemImage: "safari.fill")
-                                    .foregroundColor(.blue)
+                                Label("Open Google Login (In-App)", systemImage: "safari.fill")
+                                    .foregroundColor(.cyan)
                             }
 
-                            HStack(spacing: 8) {
-                                TextField("Paste authorization code here...", text: $authCodeInput)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                Button("Submit") {
-                                    agent.submitAgyAuthCode(authCodeInput)
+                            Button {
+                                UIApplication.shared.open(authURL)
+                            } label: {
+                                Label("Open in External Safari", systemImage: "arrow.up.right.square")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    TextField("Authorization code (4/...)", text: $authCodeInput)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                    Button("Paste & Verify") {
+                                        if let clip = UIPasteboard.general.string,
+                                           !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                            authCodeInput = AntigravityAgentEngine.extractOAuthCode(from: clip)
+                                        }
+                                        agent.submitAgyAuthCode(authCodeInput)
+                                    }
+                                    .buttonStyle(.borderedProminent)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(authCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                if !authCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button("Verify Typed Code") {
+                                        agent.submitAgyAuthCode(authCodeInput)
+                                    }
+                                    .font(.caption)
+                                }
+                            }
+                        }
+
+                        if agent.isAgySignedIn {
+                            Button(role: .destructive) {
+                                Task { await agent.logoutAgy(system: system) }
+                            } label: {
+                                Label("Sign Out of Antigravity CLI", systemImage: "rectangle.portrait.and.arrow.right")
                             }
                         }
 
                         Button {
                             guard !isSettingUp else { return }
                             isSettingUp = true
-                            cliStatus = "Installing / checking agy CLI in Ubuntu..."
+                            cliStatus = "Installing / checking agy CLI in Ubuntu (zero-RAM host fetch)..."
                             Task {
                                 let out = await agent.installAntigravityCLI(system: system)
                                 cliStatus = out
@@ -644,7 +799,7 @@ private struct AGProviderSettingsSheet: View {
                             }
                         } label: {
                             HStack {
-                                Label("1-Tap: Install / Check agy CLI", systemImage: "arrow.down.circle.fill")
+                                Label("Install / Update agy Binary", systemImage: "arrow.down.circle.fill")
                                 Spacer()
                                 if isSettingUp { ProgressView() }
                             }
@@ -653,18 +808,18 @@ private struct AGProviderSettingsSheet: View {
                         Button {
                             onOpenAgyLogin()
                         } label: {
-                            Label("Open in Terminal (Manual)", systemImage: "terminal")
+                            Label("Open agy TUI in Terminal", systemImage: "terminal")
                                 .foregroundColor(.secondary)
                         }
                     } header: {
-                        Text("Antigravity CLI (Google Pro)")
+                        Text("Antigravity CLI (Headless OAuth)")
                     } footer: {
-                        Text("Tap Sign in, tap Open Google Login in Safari, copy the code from Google, and paste it right here — no Terminal commands needed.")
+                        Text("Uses 'agy login --no-browser' (no heavy TUI). Tap Sign in: Google opens right in-app; copy the code and tap Done — the app auto-detects and verifies your clipboard code.")
                     }
 
                     let combinedStatus = !agent.agyAuthStatus.isEmpty ? agent.agyAuthStatus : cliStatus
                     if !combinedStatus.isEmpty {
-                        Section("Status") {
+                        Section("Auth Status") {
                             Text(combinedStatus)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundColor(.secondary)
@@ -716,21 +871,96 @@ private struct AGProviderSettingsSheet: View {
                     }
                 }
 
+                Section {
+                    Picker("Model AI", selection: $selectedModelDraft) {
+                        ForEach(providerModelChoices, id: \.self) { m in
+                            Text(m).tag(m)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .onChangeCompat(of: selectedModelDraft) { chosen in
+                        guard !chosen.isEmpty else { return }
+                        agent.selectModel(chosen, for: provider, system: system)
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField(
+                            provider == .antigravityCLI
+                                ? "Custom CLI Model (e.g. gemini-4-carbon-high)"
+                                : (provider == .opencode ? "Custom Model (e.g. google/gemini-2.5-pro)" : "Custom Model ID"),
+                            text: $customModel
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                        if !customModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button("Use") {
+                                let trimmed = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !trimmed.isEmpty else { return }
+                                agent.selectModel(trimmed, for: provider, system: system)
+                                selectedModelDraft = trimmed
+                                customModel = ""
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+
+                    Button {
+                        guard !isRefreshingModels else { return }
+                        isRefreshingModels = true
+                        Task {
+                            await agent.fetchAvailableModels(for: provider, system: system)
+                            let updated = agent.models(for: provider)
+                            if !updated.contains(selectedModelDraft), let first = updated.first {
+                                selectedModelDraft = first
+                            }
+                            isRefreshingModels = false
+                        }
+                    } label: {
+                        HStack {
+                            Label(
+                                provider == .antigravityCLI ? "Sync Models from agy CLI" : "Refresh Model AI List",
+                                systemImage: "arrow.clockwise"
+                            )
+                            Spacer()
+                            if isRefreshingModels { ProgressView() }
+                        }
+                    }
+                } header: {
+                    Text("Model AI")
+                } footer: {
+                    Text(provider == .antigravityCLI
+                         ? "Passed directly via 'agy --model <id>' and synced to ~/.gemini/antigravity-cli/settings.json. Choose 'agy-default' to let Antigravity CLI use its account default."
+                         : "Pick from available models or enter any custom Model ID.")
+                }
+
                 if provider != .gemini && provider != .antigravityCLI {
                     Section {
                         TextField("https://api.example.com/v1", text: $baseURL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
-                        TextField(provider == .opencode ? "Model ID (e.g. google/gemini-2.5-pro)" : "Model ID (e.g. gpt-4o-mini)", text: $customModel)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
                     } header: {
-                        Text("Endpoint & Model")
+                        Text("API Endpoint")
                     } footer: {
                         Text(provider == .opencode
-                             ? "Default: http://127.0.0.1:4096. Format model as provider/model."
+                             ? "Default: http://127.0.0.1:4096."
                              : "Supports OpenAI-compatible /v1 or full /chat/completions URLs.")
+                    }
+                }
+
+                Section("iOS Tweak Toolchain (Low-RAM)") {
+                    Button {
+                        onOpenTheosManager()
+                    } label: {
+                        HStack {
+                            Label("PocketTheos Environment", systemImage: "hammer.fill")
+                                .foregroundColor(.cyan)
+                            Spacer()
+                            Text(agent.isTheosInstalled ? "Ready" : "Install")
+                                .font(.caption)
+                                .foregroundColor(agent.isTheosInstalled ? .green : .secondary)
+                        }
                     }
                 }
 
@@ -740,27 +970,262 @@ private struct AGProviderSettingsSheet: View {
                             provider: provider,
                             key: apiKey,
                             baseURL: baseURL,
-                            customModel: customModel
+                            selectedModelChoice: selectedModelDraft,
+                            customModel: customModel,
+                            system: system
                         )
                         isPresented = false
                     }
                 }
             }
-            .navigationTitle("API & Provider")
+            .navigationTitle("API, Model AI & Tools")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { isPresented = false }
+                    Button("Close") {
+                        agent.cancelAgyLogin()
+                        isPresented = false
+                    }
+                }
+            }
+            .sheet(item: $safariAuthItem, onDismiss: {
+                tryAutoPasteOAuthCodeFromClipboard()
+            }) { item in
+                AGOAuthSafariSheet(url: item.url)
+                    .ignoresSafeArea()
+            }
+            .onChangeCompat(of: agent.agyAuthURLTrigger) { _ in
+                if let url = agent.agyAuthURL, safariAuthItem == nil {
+                    safariAuthItem = AGOAuthURLItem(url: url)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                if agent.isAgyAuthRunning && agent.agyAuthURL != nil {
+                    tryAutoPasteOAuthCodeFromClipboard()
                 }
             }
             .onAppear {
                 provider = agent.selectedProvider
                 apiKey = agent.apiKey(for: provider)
                 baseURL = agent.baseURL(for: provider)
+                selectedModelDraft = agent.savedModel(for: provider)
+                Task {
+                    if system.state == .running {
+                        await agent.refreshAgyAuthStatus(system: system)
+                        await agent.refreshPocketTheosStatus(system: system)
+                    }
+                    await agent.fetchAvailableModels(for: provider, system: system)
+                }
             }
             .onDisappear {
-                agent.cancelAgyLogin()
+                if !isPresented {
+                    agent.cancelAgyLogin()
+                }
             }
+        }
+    }
+
+    private func tryAutoPasteOAuthCodeFromClipboard() {
+        guard agent.isAgyAuthRunning,
+              let code = AntigravityAgentEngine.looksLikeClipboardOAuthCode(UIPasteboard.general.string),
+              code != lastAutoSubmittedCode else {
+            return
+        }
+        lastAutoSubmittedCode = code
+        authCodeInput = code
+        agent.submitAgyAuthCode(code)
+    }
+}
+
+// MARK: - Dedicated PocketTheos Low-RAM Environment Sheet
+
+private struct AGPocketTheosSheet: View {
+    @ObservedObject var agent: AntigravityAgentEngine
+    let system: LinuxSystem
+    let sessionManager: TerminalSessionManager
+    @Binding var selectedTab: Int
+    @Binding var isPresented: Bool
+
+    @State private var sdkVersion = "16.5"
+    @State private var projectKind = "tweak"
+    @State private var projectScheme = "rootless"
+    @State private var projectName = "MyPocketTweak"
+    @State private var bundleFilter = "com.apple.springboard"
+    @State private var isCreatingProject = false
+
+    private let sdkChoices = ["16.5", "15.6", "14.5"]
+
+    var body: some View {
+        NavigationStackCompat {
+            Form {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: agent.isTheosInstalled ? "checkmark.seal.fill" : "hammer.circle")
+                            .foregroundColor(agent.isTheosInstalled ? .green : .cyan)
+                            .font(.system(size: 20))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("PocketTheos for Swipterm ARM64")
+                                .font(.system(size: 14.5, weight: .semibold))
+                            Text(agent.theosStatusSummary)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if agent.isInstallingTheos {
+                            ProgressView()
+                        }
+                    }
+
+                    Picker("iOS SDK", selection: $sdkVersion) {
+                        ForEach(sdkChoices, id: \.self) { v in
+                            Text("iPhoneOS \(v) SDK").tag(v)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Button {
+                        Task { await agent.installPocketTheos(sdkVersion: sdkVersion, system: system) }
+                    } label: {
+                        Label(
+                            agent.isTheosInstalled ? "Repair / Switch SDK (Zero-RAM Stream)" : "1-Tap Install PocketTheos (No OOM)",
+                            systemImage: "arrow.down.circle.fill"
+                        )
+                        .foregroundColor(.cyan)
+                    }
+                    .disabled(agent.isInstallingTheos)
+
+                    HStack {
+                        Button {
+                            Task { await agent.runPocketTheosDoctor(system: system) }
+                        } label: {
+                            Label("Doctor Test", systemImage: "stethoscope")
+                        }
+                        .disabled(agent.isInstallingTheos)
+
+                        Spacer()
+
+                        Button {
+                            system.reclaimMemory()
+                            Task {
+                                let out = await agent.runUbuntuShell("pocket-theos clean-ram 2>/dev/null || rm -rf /tmp/theos* /var/tmp/theos-tmp/*", system: system, timeoutSeconds: 20)
+                                agent.theosInstallLog += "\n" + out + "\n"
+                                system.reclaimMemory()
+                            }
+                        } label: {
+                            Label("Free VM RAM", systemImage: "memorychip")
+                                .foregroundColor(.orange)
+                        }
+                    }
+                } header: {
+                    Text("Custom Low-RAM Toolchain")
+                } footer: {
+                    Text("Replaces the 3.5 GB Swift tarball & /tmp RAM tmpfs with native ARM64 Clang + ld64.lld + custom Mach-O libclang_rt.ios.a + Procursus ldid + host-streamed iPhoneOS.sdk (<150 MB peak RAM).")
+                }
+
+                Section("Quick Project Generator") {
+                    Picker("Template", selection: $projectKind) {
+                        Text("Jailbreak Tweak").tag("tweak")
+                        Text("Jailed Dylib (IPA)").tag("jailed")
+                        Text("ARM64 CLI Tool").tag("tool")
+                    }
+
+                    if projectKind == "tweak" {
+                        Picker("Package Scheme", selection: $projectScheme) {
+                            Text("Rootless (/var/jb)").tag("rootless")
+                            Text("Rootful (/Library)").tag("rootful")
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    TextField("Project Name (e.g. SmokedMenu)", text: $projectName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    if projectKind != "tool" {
+                        TextField("Target Bundle ID", text: $bundleFilter)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+
+                    Button {
+                        createAndBuildSampleProject(buildImmediately: true)
+                    } label: {
+                        HStack {
+                            Label("Create & Build (.deb / .dylib)", systemImage: "hammer.fill")
+                            Spacer()
+                            if isCreatingProject { ProgressView() }
+                        }
+                    }
+                    .disabled(!agent.isTheosInstalled || agent.isInstallingTheos || isCreatingProject)
+
+                    Button {
+                        isPresented = false
+                        let shortcut = TerminalShortcut(
+                            name: "PocketTheos Shell",
+                            command: "[ -r /etc/profile.d/pocket-theos.sh ] && . /etc/profile.d/pocket-theos.sh; mkdir -p \"$HOME/projects\" && cd \"$HOME/projects\"; pocket-theos help; exec \"${SHELL:-/bin/bash}\" -l"
+                        )
+                        sessionManager.addSession(shortcut: shortcut)
+                        selectedTab = 2
+                    } label: {
+                        Label("Open PocketTheos in Terminal", systemImage: "terminal")
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                if !agent.theosInstallLog.isEmpty {
+                    Section("Console Output") {
+                        ScrollView {
+                            Text(agent.theosInstallLog)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(Color(white: 0.88))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(minHeight: 160, maxHeight: 260)
+                    }
+                }
+            }
+            .navigationTitle("PocketTheos")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { isPresented = false }
+                }
+            }
+            .task {
+                if system.state == .running {
+                    await agent.refreshPocketTheosStatus(system: system)
+                }
+            }
+        }
+    }
+
+    private func sanitizeIdentifier(_ raw: String, fallback: String) -> String {
+        let filtered = raw.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." }
+        return filtered.isEmpty ? fallback : filtered
+    }
+
+    private func createAndBuildSampleProject(buildImmediately: Bool) {
+        guard !isCreatingProject else { return }
+        isCreatingProject = true
+        let cleanName = sanitizeIdentifier(projectName, fallback: "MyPocketTweak").replacingOccurrences(of: ".", with: "_")
+        let cleanBundle = sanitizeIdentifier(bundleFilter, fallback: "com.apple.springboard")
+        let kind = projectKind
+        let scheme = projectScheme
+        agent.theosInstallLog = "[PocketTheos] Scaffolding \(cleanName) (\(kind), \(scheme))...\n"
+
+        Task {
+            let buildStep = buildImmediately ? " && pocket-theos build \"$HOME/projects/\(cleanName)\"" : ""
+            let cmd = """
+            [ -r /etc/profile.d/pocket-theos.sh ] && . /etc/profile.d/pocket-theos.sh
+            mkdir -p "$HOME/projects" && cd "$HOME/projects"
+            rm -rf "\(cleanName)"
+            pocket-theos new '\(kind)' '\(cleanName)' '\(cleanBundle)' '\(scheme)'\(buildStep)
+            """
+            let out = await agent.runUbuntuShell(cmd, system: system, timeoutSeconds: 240)
+            agent.theosInstallLog += out + "\n"
+            system.reclaimMemory()
+            isCreatingProject = false
         }
     }
 }

@@ -312,9 +312,14 @@ final class LinuxSystem {
         }
     }
 
+    var activeDefaultUser: String {
+        store.activeContainer?.metadata.defaultUser ?? "root"
+    }
+
     func openSession(
         columns: UInt16,
         rows: UInt16,
+        user: String? = nil,
         workingDirectory: String? = nil,
         command: String? = nil
     ) async throws -> SessionHandle {
@@ -323,8 +328,9 @@ final class LinuxSystem {
         }
         let terminal = try runtime.makeTerminal(size: LinuxTerminal.Size(columns: columns, rows: rows))
         do {
+            let targetUser = user ?? store.activeContainer!.metadata.defaultUser
             let process = try await runtime.login(
-                user: store.activeContainer!.metadata.defaultUser,
+                user: targetUser,
                 on: terminal,
                 workingDirectory: workingDirectory,
                 command: command,
@@ -714,6 +720,14 @@ final class LinuxSystem {
             center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated {
                     self.location.reconcile()
+                }
+            }
+            center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    #if DEBUG || SIDELOAD
+                        UnsandboxedPlatform.removeMemoryLimit()
+                    #endif
+                    self.reclaimMemory()
                 }
             }
             location.onBackgroundKeepAliveChange = {
