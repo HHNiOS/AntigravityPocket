@@ -76,6 +76,25 @@ struct AntigravityRootView: View {
                     }
                     pendingPromptText = note
                     selectedTab = 0
+                },
+                onOpenInTerminal: { directory, command in
+                    let dirExpr = (directory.isEmpty || directory == "~")
+                        ? "\"$HOME\""
+                        : "'" + directory.replacingOccurrences(of: "'", with: "'\\''") + "'"
+                    let folderName = (directory.isEmpty || directory == "~") ? "~" : (directory as NSString).lastPathComponent
+                    let envPrefix = "[ -r /etc/profile.d/pocket-theos.sh ] && . /etc/profile.d/pocket-theos.sh; cd \(dirExpr) 2>/dev/null"
+                    let shellCmd: String
+                    let title: String
+                    if let command, !command.isEmpty {
+                        shellCmd = "\(envPrefix); \(command); exec \"${SHELL:-/bin/bash}\" -l"
+                        title = "Run: \(folderName)"
+                    } else {
+                        shellCmd = "\(envPrefix); pwd; exec \"${SHELL:-/bin/bash}\" -l"
+                        title = "IDE: \(folderName)"
+                    }
+                    let shortcut = TerminalShortcut(name: title, command: shellCmd)
+                    sessionManager.addSession(shortcut: shortcut)
+                    selectedTab = 3
                 }
             )
             .tabItem {

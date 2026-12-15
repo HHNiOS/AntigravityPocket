@@ -44,6 +44,7 @@ struct AntigravityIDEView: View {
     let system: LinuxSystem
     @Binding var pendingIDEFile: (path: String, source: IDEWorkspaceSource)?
     let onSendToAgent: (String, String) -> Void
+    let onOpenInTerminal: (String, String?) -> Void
 
     @State private var source: IDEWorkspaceSource = .ubuntu
     @State private var currentFolder: String = ""
@@ -54,9 +55,6 @@ struct AntigravityIDEView: View {
     @State private var activeTabID: String?
 
     @State private var showExplorerSheet = false
-    @State private var showConsole = false
-    @State private var consoleOutput = ""
-    @State private var isRunningCommand = false
     @State private var customRunCommand = ""
     @State private var showRunSheet = false
 
@@ -85,9 +83,6 @@ struct AntigravityIDEView: View {
                         openTabsStrip
                     }
                     editorArea
-                    if showConsole {
-                        consoleDrawer
-                    }
                 }
             }
             .navigationTitle("IDE")
@@ -114,12 +109,16 @@ struct AntigravityIDEView: View {
                         Button {
                             runActiveProject()
                         } label: {
-                            Image(systemName: isRunningCommand ? "hourglass" : "play.fill")
+                            Image(systemName: "play.fill")
                                 .foregroundColor(Color(red: 0.133, green: 0.773, blue: 0.369))
                         }
-                        .disabled(isRunningCommand)
 
                         Menu {
+                            Button {
+                                openCurrentFolderInTerminal(command: nil)
+                            } label: {
+                                Label(IDEL10n.t("cd to Folder in Terminal", "Tự động cd vào Terminal"), systemImage: "terminal")
+                            }
                             Button {
                                 showNewFileAlert = true
                             } label: {
@@ -142,12 +141,7 @@ struct AntigravityIDEView: View {
                             Button {
                                 showRunSheet = true
                             } label: {
-                                Label(IDEL10n.t("Custom Run Command...", "Lệnh chạy tuỳ chỉnh..."), systemImage: "terminal")
-                            }
-                            Button {
-                                showConsole.toggle()
-                            } label: {
-                                Label(showConsole ? IDEL10n.t("Hide Console", "Ẩn Console") : IDEL10n.t("Show Console", "Hiện Console"), systemImage: "rectangle.bottomthird.inset.filled")
+                                Label(IDEL10n.t("Run Command in Terminal...", "Chạy lệnh ở Terminal..."), systemImage: "play.rectangle")
                             }
                             Divider()
                             Button {
@@ -205,9 +199,10 @@ struct AntigravityIDEView: View {
                             TextField("make package / python3 main.py", text: $customRunCommand)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
-                            Button(IDEL10n.t("Run", "Chạy")) {
+                            Button(IDEL10n.t("Run in Terminal", "Chạy ở Terminal")) {
+                                let cmd = customRunCommand.trimmingCharacters(in: .whitespacesAndNewlines)
                                 showRunSheet = false
-                                executeInConsole(customRunCommand)
+                                openCurrentFolderInTerminal(command: cmd)
                             }
                             .disabled(customRunCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
@@ -277,14 +272,20 @@ struct AntigravityIDEView: View {
             Spacer()
 
             Button {
-                showConsole.toggle()
+                openCurrentFolderInTerminal(command: nil)
             } label: {
-                Image(systemName: "terminal")
-                    .font(.system(size: 13))
-                    .foregroundColor(showConsole ? Color(red: 0.133, green: 0.773, blue: 0.369) : Color(white: 0.75))
-                    .frame(width: 32, height: 32)
-                    .background(Color.white.opacity(0.06))
-                    .cornerRadius(8)
+                HStack(spacing: 5) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text("cd")
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                }
+                .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.14))
+                .cornerRadius(8)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.35), lineWidth: 1))
             }
         }
         .padding(.horizontal, 12)
@@ -440,58 +441,6 @@ struct AntigravityIDEView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color(red: 0.06, green: 0.075, blue: 0.105))
-    }
-
-    private var consoleDrawer: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(isRunningCommand ? Color.orange : Color(red: 0.133, green: 0.773, blue: 0.369))
-                        .frame(width: 7, height: 7)
-                    Text(isRunningCommand ? IDEL10n.t("Running...", "Đang chạy...") : IDEL10n.t("Output", "Kết quả"))
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.white)
-                }
-                Spacer()
-                if !consoleOutput.isEmpty, let tab = activeTab {
-                    Button(IDEL10n.t("Ask Agent", "Hỏi Trợ lý")) {
-                        onSendToAgent(tab.path, "Fix or explain this output:\n```\n\(consoleOutput.suffix(3000))\n```")
-                    }
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.cyan)
-                    .padding(.trailing, 8)
-                }
-                Button(IDEL10n.t("Clear", "Xoá")) {
-                    consoleOutput = ""
-                }
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-                .padding(.trailing, 8)
-                Button {
-                    showConsole = false
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color(red: 0.07, green: 0.09, blue: 0.13))
-
-            ScrollView {
-                Text(consoleOutput.isEmpty ? IDEL10n.t("Ready.", "Sẵn sàng.") : consoleOutput)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundColor(Color(white: 0.88))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-            }
-            .frame(height: 165)
-            .background(Color(red: 0.03, green: 0.04, blue: 0.06))
-        }
-        .overlay(Rectangle().frame(height: 1).foregroundColor(Color.white.opacity(0.10)), alignment: .top)
     }
 
     // MARK: - Actions
@@ -703,20 +652,27 @@ struct AntigravityIDEView: View {
             showRunSheet = true
             return
         }
-        executeInConsole(cmd)
+        openCurrentFolderInTerminal(command: cmd)
     }
 
-    private func executeInConsole(_ command: String) {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isRunningCommand else { return }
-        showConsole = true
-        isRunningCommand = true
-        consoleOutput = "$ \(trimmed)\n"
-        Task {
-            let out = await agent.runUbuntuShell(trimmed, system: system, timeoutSeconds: 180)
-            consoleOutput += out
-            isRunningCommand = false
+    private func openCurrentFolderInTerminal(command: String?) {
+        if source == .workspace {
+            statusBanner = IDEL10n.t(
+                "Switch to an Ubuntu folder to open in Terminal.",
+                "Hãy chuyển sang thư mục Ubuntu để tự động cd vào Terminal."
+            )
+            return
         }
+        let targetDir: String
+        if !currentFolder.isEmpty {
+            targetDir = currentFolder
+        } else if let tab = activeTab, tab.source == .ubuntu {
+            targetDir = (tab.path as NSString).deletingLastPathComponent
+        } else {
+            targetDir = "~"
+        }
+        let trimmed = command?.trimmingCharacters(in: .whitespacesAndNewlines)
+        onOpenInTerminal(targetDir, (trimmed?.isEmpty == false) ? trimmed : nil)
     }
 }
 
