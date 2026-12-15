@@ -924,9 +924,34 @@ private struct AGMarkdownView: View {
 private struct AGRichTextBlock: View {
     let text: String
 
+    private var normalizedLines: [String] {
+        let raw = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        var out: [String] = []
+        var prevEmpty = false
+        for line in raw {
+            let isEmpty = line.trimmingCharacters(in: .whitespaces).isEmpty
+            if isEmpty {
+                if !prevEmpty && !out.isEmpty {
+                    out.append("")
+                }
+                prevEmpty = true
+            } else {
+                out.append(line)
+                prevEmpty = false
+            }
+        }
+        while out.last?.isEmpty == true {
+            out.removeLast()
+        }
+        return out
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, rawLine in
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(normalizedLines.enumerated()), id: \.offset) { _, rawLine in
                 lineView(rawLine)
             }
         }
@@ -937,7 +962,7 @@ private struct AGRichTextBlock: View {
     private func lineView(_ rawLine: String) -> some View {
         let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty {
-            Spacer().frame(height: 2)
+            Color.clear.frame(height: 4)
         } else if trimmed.hasPrefix("### ") {
             inlineMarkdown(String(trimmed.dropFirst(4)))
                 .font(.system(size: 15.5, weight: .bold))

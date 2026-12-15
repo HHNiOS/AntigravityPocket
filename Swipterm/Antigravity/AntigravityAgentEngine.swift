@@ -966,11 +966,11 @@ final class AntigravityAgentEngine: ObservableObject {
         }
     }
 
-    func runUbuntuShell(_ command: String, system: LinuxSystem) async -> String {
-        await runInUbuntu(command, system: system)
+    func runUbuntuShell(_ command: String, system: LinuxSystem, timeoutSeconds: Int = 180) async -> String {
+        await runInUbuntu(command, system: system, timeoutSeconds: timeoutSeconds)
     }
 
-    private func runInUbuntu(_ command: String, system: LinuxSystem) async -> String {
+    private func runInUbuntu(_ command: String, system: LinuxSystem, timeoutSeconds: Int = 180) async -> String {
         guard system.state == .running else {
             return "[Ubuntu VM is not running yet. Switch to the Terminal tab to wait for boot.]"
         }
@@ -986,7 +986,7 @@ final class AntigravityAgentEngine: ObservableObject {
                 return String(data: collected, encoding: .utf8) ?? ""
             }
             let timeoutTask = Task {
-                try? await Task.sleep(nanoseconds: 90_000_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds) * 1_000_000_000)
                 guard !Task.isCancelled else { return }
                 try? process.send(.kill)
                 terminal.close()
@@ -1006,10 +1006,10 @@ final class AntigravityAgentEngine: ObservableObject {
             let rawOutput = await reader.value
             let output = Self.clipToolOutput(rawOutput, limit: 12_000)
             if !output.isEmpty {
-                return timedOut ? output + "\n[Timed out after 90s]" : output
+                return timedOut ? output + "\n[Timed out after \(timeoutSeconds)s]" : output
             }
             if timedOut {
-                return "[Command timed out after 90s with no output]"
+                return "[Command timed out after \(timeoutSeconds)s with no output]"
             }
             switch termination {
             case let .exited(code):
@@ -1140,15 +1140,17 @@ final class AntigravityAgentEngine: ObservableObject {
         echo "__AGY_END__"
         rm -f /tmp/agy_prompt.txt \(cleanupPaths)
         """
-        let raw = await runInUbuntu(cmd, system: system)
-        var cleaned = Self.stripANSI(raw)
+        let raw = await runInUbuntu(cmd, system: system, timeoutSeconds: 600)
+        var cleaned = Self.stripANSI(raw).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         if let beginRange = cleaned.range(of: "__AGY_BEGIN__") {
             cleaned = String(cleaned[beginRange.upperBound...])
         }
         if let endRange = cleaned.range(of: "__AGY_END__") {
             cleaned = String(cleaned[..<endRange.lowerBound])
         }
-        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        cleaned = cleaned
+            .replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty {
             throw NSError(domain: "AntigravityCLI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Empty output from agy. Make sure you signed in via Key -> Antigravity CLI -> Sign in with Google (Pro)."])
         }
