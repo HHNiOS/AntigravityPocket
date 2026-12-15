@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import Security
+import SwiptermKit
 
 struct AGWorkspaceFile: Identifiable, Hashable {
     let id: String
@@ -8,6 +9,19 @@ struct AGWorkspaceFile: Identifiable, Hashable {
     let relativePath: String
     let isDirectory: Bool
     let size: Int64
+
+    var isArchive: Bool {
+        let lower = name.lowercased()
+        return lower.hasSuffix(".zip")
+            || lower.hasSuffix(".tar")
+            || lower.hasSuffix(".tar.gz")
+            || lower.hasSuffix(".tgz")
+            || lower.hasSuffix(".tar.xz")
+            || lower.hasSuffix(".txz")
+            || lower.hasSuffix(".tar.bz2")
+            || lower.hasSuffix(".tbz2")
+            || lower.hasSuffix(".tar.zst")
+    }
 }
 
 struct AGSkill: Identifiable, Hashable {
@@ -55,6 +69,7 @@ enum AGKeychain {
 final class AntigravityWorkspace: ObservableObject {
     @Published var currentRelativePath: String = ""
     @Published var files: [AGWorkspaceFile] = []
+    @Published var allFiles: [AGWorkspaceFile] = []
     @Published var skills: [AGSkill] = []
     @Published var rulesContent: String = ""
 
@@ -95,6 +110,7 @@ final class AntigravityWorkspace: ObservableObject {
 
     func refresh() {
         files = (try? listDir(currentRelativePath)) ?? []
+        allFiles = collectAllFiles()
         loadSkillsAndRules()
     }
 
@@ -112,6 +128,27 @@ final class AntigravityWorkspace: ObservableObject {
             if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
+    }
+
+    private func collectAllFiles(limit: Int = 300) -> [AGWorkspaceFile] {
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        var items: [AGWorkspaceFile] = []
+        for case let url as URL in enumerator {
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            let isDir = vals?.isDirectory ?? false
+            guard !isDir else { continue }
+            let size = Int64(vals?.fileSize ?? 0)
+            let rel = url.path.replacingOccurrences(of: rootURL.path + "/", with: "")
+            items.append(AGWorkspaceFile(id: rel, name: url.lastPathComponent, relativePath: rel, isDirectory: false, size: size))
+            if items.count >= limit { break }
+        }
+        return items.sorted { $0.relativePath.localizedCaseInsensitiveCompare($1.relativePath) == .orderedAscending }
     }
 
     func readFile(_ relativePath: String) throws -> String {
@@ -132,6 +169,87 @@ final class AntigravityWorkspace: ObservableObject {
             throw NSError(domain: "AntigravityWorkspace", code: 404, userInfo: [NSLocalizedDescriptionKey: "Target snippet not found in \(relativePath)"])
         }
         try writeFile(relativePath, content: current.replacingOccurrences(of: target, with: replacement))
+    }
+
+    func createDirectory(_ relativePath: String) throws {
+        let target = try resolveSafeURL(relativePath)
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        refresh()
+    }
+
+    func deleteItem(_ relativePath: String) throws {
+        let target = try resolveSafeURL(relativePath)
+        guard target.path != rootURL.path else { return }
+        try fm.removeItem(at: target)
+        refresh()
+    }
+
+    @discardableResult
+    func importExternalURL(_ externalURL: URL, into relativeDir: String) throws -> String {
+        let accessed = externalURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                externalURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        let destDir = try resolveSafeURL(relativeDir)
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let destURL = destDir.appendingPathComponent(externalURL.lastPathComponent).standardizedFileURL
+        guard destURL.path.hasPrefix(rootURL.path + "/") else {
+            throw NSError(domain: "AntigravityWorkspace", code: 403, userInfo: [NSLocalizedDescriptionKey: "Invalid destination path"])
+        }
+        if fm.fileExists(atPath: destURL.path) {
+            try fm.removeItem(at: destURL)
+        }
+        try fm.copyItem(at: externalURL, to: destURL)
+        refresh()
+        return destURL.path.replacingOccurrences(of: rootURL.path + "/", with: "")
+    }
+
+    @discardableResult
+    func extractArchive(_ relativePath: String) throws -> String {
+        let archiveURL = try resolveSafeURL(relativePath)
+        let baseName = Self.stripArchiveExtension(archiveURL.lastPathComponent)
+        let parentDir = archiveURL.deletingLastPathComponent()
+        let destRoot = parentDir.appendingPathComponent(baseName, isDirectory: true).standardizedFileURL
+        guard destRoot.path.hasPrefix(rootURL.path + "/") else {
+            throw NSError(domain: "AntigravityWorkspace", code: 403, userInfo: [NSLocalizedDescriptionKey: "Invalid extraction path"])
+        }
+        try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
+
+        let reader = try LinuxArchiveReader(contentsOf: archiveURL)
+        while let entry = try reader.next() {
+            let cleaned = entry.name
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !cleaned.isEmpty, cleaned != "." else { continue }
+            let components = cleaned.split(separator: "/").map(String.init)
+            guard !components.contains("..") else { continue }
+
+            let outURL = destRoot.appendingPathComponent(components.joined(separator: "/")).standardizedFileURL
+            guard outURL.path == destRoot.path || outURL.path.hasPrefix(destRoot.path + "/") else { continue }
+
+            if entry.name.hasSuffix("/") {
+                try fm.createDirectory(at: outURL, withIntermediateDirectories: true)
+            } else {
+                try fm.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let data = try reader.readToEnd()
+                try data.write(to: outURL, options: .atomic)
+            }
+        }
+        refresh()
+        return destRoot.path.replacingOccurrences(of: rootURL.path + "/", with: "")
+    }
+
+    private static func stripArchiveExtension(_ name: String) -> String {
+        let lower = name.lowercased()
+        for ext in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz", ".tbz2", ".zip", ".tar"] {
+            if lower.hasSuffix(ext) {
+                let end = name.index(name.endIndex, offsetBy: -ext.count)
+                let stem = String(name[..<end])
+                return stem.isEmpty ? "extracted" : stem
+            }
+        }
+        return name + "_extracted"
     }
 
     func searchFiles(query: String) -> [String] {

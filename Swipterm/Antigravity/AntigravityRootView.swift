@@ -1,5 +1,7 @@
 import Perception
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 struct AntigravityRootView: View {
     let services: AppServices
@@ -9,6 +11,7 @@ struct AntigravityRootView: View {
     @StateObject private var workspace = AntigravityWorkspace()
     @StateObject private var agent = AntigravityAgentEngine()
     @State private var selectedTab = 0
+    @State private var pendingAttachments: [String] = []
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -16,18 +19,27 @@ struct AntigravityRootView: View {
                 agent: agent,
                 workspace: workspace,
                 system: services.system,
-                showSettings: $showSettings
+                showSettings: $showSettings,
+                pendingAttachments: $pendingAttachments
             )
             .tabItem {
                 Label("Agent", systemImage: "sparkles")
             }
             .tag(0)
 
-            AGFilesView(workspace: workspace)
-                .tabItem {
-                    Label("Files", systemImage: "folder")
+            AGFilesView(
+                workspace: workspace,
+                onAttachToAgent: { relPath in
+                    if !pendingAttachments.contains(relPath) {
+                        pendingAttachments.append(relPath)
+                    }
+                    selectedTab = 0
                 }
-                .tag(1)
+            )
+            .tabItem {
+                Label("Files", systemImage: "folder")
+            }
+            .tag(1)
 
             TerminalContainerView(sessionManager: sessionManager, showSettings: $showSettings)
                 .tabItem {
@@ -37,18 +49,28 @@ struct AntigravityRootView: View {
         }
         .tint(.white)
         .preferredColorScheme(.dark)
+        .onChangeCompat(of: selectedTab) { _ in
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
     }
 }
+
+// MARK: - Agent Chat View
 
 private struct AGAgentView: View {
     @ObservedObject var agent: AntigravityAgentEngine
     @ObservedObject var workspace: AntigravityWorkspace
     let system: LinuxSystem
     @Binding var showSettings: Bool
+    @Binding var pendingAttachments: [String]
 
     @State private var promptText = ""
     @State private var showKeySheet = false
     @State private var keyDraft = ""
+    @State private var showSessionsSheet = false
+    @State private var showWorkspacePicker = false
+    @State private var showSkillBrowser = false
+    @FocusState private var isPromptFocused: Bool
 
     private var activeSlashQuery: String? {
         guard !promptText.hasSuffix(" "), !promptText.hasSuffix("\n") else { return nil }
@@ -58,9 +80,14 @@ private struct AGAgentView: View {
     }
 
     private var matchingSkills: [AGSkill] {
+        if showSkillBrowser {
+            return workspace.skills
+        }
         guard let q = activeSlashQuery else { return [] }
         if q.isEmpty { return workspace.skills }
-        return workspace.skills.filter { $0.name.localizedCaseInsensitiveContains(q) }
+        return workspace.skills.filter {
+            $0.name.localizedCaseInsensitiveContains(q) || $0.description.localizedCaseInsensitiveContains(q)
+        }
     }
 
     var body: some View {
@@ -70,85 +97,40 @@ private struct AGAgentView: View {
 
                 VStack(spacing: 0) {
                     if agent.messages.isEmpty {
-                        Spacer()
-                        VStack(spacing: 10) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 30))
-                                .foregroundColor(Color(white: 0.7))
-                            Text("Antigravity")
-                                .font(.system(size: 22, weight: .bold))
-                                .foregroundColor(.white)
-                            Text("Ubuntu ARM64 • Documents/Workspace")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                        Spacer()
+                        emptyStateView
                     } else {
-                        ScrollViewReader { proxy in
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 16) {
-                                    ForEach(agent.messages) { msg in
-                                        AGMessageRow(message: msg)
-                                            .id(msg.id)
-                                    }
-                                }
-                                .padding(16)
-                            }
-                            .onChangeCompat(of: agent.messages.count) { _ in
-                                if let last = agent.messages.last {
-                                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
-                                }
-                            }
-                        }
+                        messageListView
                     }
 
                     if let err = agent.errorMessage {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundColor(.red)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.red.opacity(0.10))
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                            Text(err)
+                                .font(.caption)
+                                .lineLimit(3)
+                            Spacer()
+                            Button {
+                                agent.errorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2)
+                            }
+                        }
+                        .foregroundColor(.red)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.red.opacity(0.12))
                     }
 
                     if !matchingSkills.isEmpty {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 0) {
-                                ForEach(matchingSkills) { skill in
-                                    Button {
-                                        if let idx = promptText.lastIndex(of: "/") {
-                                            promptText = String(promptText[..<idx]) + "/\(skill.name) "
-                                        }
-                                    } label: {
-                                        HStack {
-                                            Text("/\(skill.name)")
-                                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                                .foregroundColor(.white)
-                                            Text(skill.description)
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(1)
-                                            Spacer()
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 9)
-                                    }
-                                    .buttonStyle(.plain)
-                                    Divider().opacity(0.25)
-                                }
-                            }
-                        }
-                        .frame(maxHeight: 180)
-                        .background(Color(red: 0.09, green: 0.09, blue: 0.12))
-                        .cornerRadius(12)
-                        .padding(.horizontal, 12)
+                        skillSuggestionPanel
                     }
 
                     composerBar
                 }
             }
-            .navigationTitle("Antigravity")
+            .navigationTitle(agent.currentSessionTitle)
             .navigationBarTitleDisplayMode(.inline)
             .task {
                 if !agent.apiKey.isEmpty {
@@ -158,6 +140,10 @@ private struct AGAgentView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     HStack(spacing: 12) {
+                        Button { showSessionsSheet = true } label: {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .foregroundColor(Color(white: 0.85))
+                        }
                         Button { showSettings = true } label: {
                             Image(systemName: "gearshape")
                                 .foregroundColor(Color(white: 0.8))
@@ -173,46 +159,224 @@ private struct AGAgentView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        agent.resetChat()
+                        isPromptFocused = false
+                        agent.newChat()
                     } label: {
                         Image(systemName: "square.and.pencil")
-                            .foregroundColor(Color(white: 0.8))
+                            .foregroundColor(Color(white: 0.85))
                     }
                 }
             }
             .sheet(isPresented: $showKeySheet) {
-                NavigationStackCompat {
-                    Form {
-                        Section("Gemini API Key") {
-                            SecureField("AIza...", text: $keyDraft)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            Button("Save Key") {
-                                agent.saveAPIKey(keyDraft)
-                                showKeySheet = false
-                            }
-                        }
+                apiKeySheet
+            }
+            .sheet(isPresented: $showSessionsSheet) {
+                AGSessionListSheet(agent: agent, isPresented: $showSessionsSheet)
+            }
+            .sheet(isPresented: $showWorkspacePicker) {
+                AGWorkspacePickerSheet(
+                    workspace: workspace,
+                    selectedPaths: $pendingAttachments,
+                    isPresented: $showWorkspacePicker
+                )
+            }
+        }
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: "sparkles")
+                .font(.system(size: 34))
+                .foregroundColor(Color(white: 0.75))
+            Text("Antigravity")
+                .font(.system(size: 22, weight: .bold))
+                .foregroundColor(.white)
+            Text("Ubuntu ARM64 • Documents/Workspace")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            if !workspace.skills.isEmpty {
+                Text("\(workspace.skills.count) skills ready • Type / or tap /")
+                    .font(.caption2)
+                    .foregroundColor(Color(white: 0.55))
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            isPromptFocused = false
+            showSkillBrowser = false
+        }
+    }
+
+    private var messageListView: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(agent.messages) { msg in
+                        AGMessageRow(message: msg)
+                            .id(msg.id)
                     }
-                    .navigationTitle("API Key")
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Close") { showKeySheet = false }
+                    if agent.isThinking {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .scaleEffect(0.8)
+                                .tint(.white)
+                            Text(agent.activeToolName.map { "Running \($0)..." } ?? "Thinking...")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
+                        .padding(.horizontal, 4)
+                        .id("thinking-indicator")
                     }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+            }
+            .modifier(ScrollDismissesKeyboardCompatModifier())
+            .onTapGesture {
+                isPromptFocused = false
+                showSkillBrowser = false
+            }
+            .onChangeCompat(of: agent.messages.count) { _ in
+                if let last = agent.messages.last {
+                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                }
+            }
+            .onChangeCompat(of: agent.isThinking) { thinking in
+                if thinking {
+                    withAnimation { proxy.scrollTo("thinking-indicator", anchor: .bottom) }
                 }
             }
         }
     }
 
-    private var composerBar: some View {
-        let canSend = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !agent.isThinking
+    private var skillSuggestionPanel: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Skills")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.secondary)
+                Spacer()
+                if showSkillBrowser {
+                    Button("Close") { showSkillBrowser = false }
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
 
-        return VStack(spacing: 8) {
-            TextField("Ask anything, / for skills...", text: $promptText)
-                .font(.system(size: 14.5))
-                .foregroundColor(.white)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(matchingSkills) { skill in
+                        Button {
+                            insertSkill(skill)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("/\(skill.name)")
+                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                if !skill.description.isEmpty {
+                                    Text(skill.description)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                        }
+                        .buttonStyle(.plain)
+                        Divider().opacity(0.2)
+                    }
+                }
+            }
+            .frame(maxHeight: 190)
+        }
+        .background(Color(red: 0.09, green: 0.09, blue: 0.12))
+        .cornerRadius(12)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.10), lineWidth: 1))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
+    }
+
+    private func insertSkill(_ skill: AGSkill) {
+        if let idx = promptText.lastIndex(of: "/"), !showSkillBrowser {
+            promptText = String(promptText[..<idx]) + "/\(skill.name) "
+        } else {
+            let prefix = promptText.isEmpty || promptText.hasSuffix(" ") || promptText.hasSuffix("\n") ? "" : " "
+            promptText += "\(prefix)/\(skill.name) "
+        }
+        showSkillBrowser = false
+    }
+
+    private var composerBar: some View {
+        let hasText = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let canSend = (hasText || !pendingAttachments.isEmpty) && !agent.isThinking
+
+        return VStack(alignment: .leading, spacing: 8) {
+            if !pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(pendingAttachments, id: \.self) { path in
+                            HStack(spacing: 5) {
+                                Image(systemName: "doc.text")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(Color(white: 0.75))
+                                Text((path as NSString).lastPathComponent)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                                Button {
+                                    pendingAttachments.removeAll { $0 == path }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(Color(white: 0.55))
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.08))
+                            .cornerRadius(8)
+                        }
+                    }
+                }
+            }
+
+            AGPromptTextField(text: $promptText)
+                .focused($isPromptFocused)
 
             HStack(spacing: 8) {
+                Button {
+                    isPromptFocused = false
+                    workspace.refresh()
+                    showWorkspacePicker = true
+                } label: {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(Color(white: 0.82))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.06))
+                        .cornerRadius(8)
+                }
+
+                Button {
+                    workspace.refresh()
+                    showSkillBrowser.toggle()
+                } label: {
+                    Text("/")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(showSkillBrowser ? .black : Color(white: 0.82))
+                        .frame(width: 28, height: 28)
+                        .background(showSkillBrowser ? Color.white : Color.white.opacity(0.06))
+                        .cornerRadius(8)
+                }
+
                 Menu {
                     ForEach(agent.availableModels, id: \.self) { m in
                         Button {
@@ -228,6 +392,7 @@ private struct AGAgentView: View {
                     HStack(spacing: 4) {
                         Text(agent.selectedModel)
                             .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9))
                     }
@@ -240,10 +405,27 @@ private struct AGAgentView: View {
 
                 Spacer()
 
+                if isPromptFocused {
+                    Button {
+                        isPromptFocused = false
+                    } label: {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .font(.system(size: 13))
+                            .foregroundColor(Color(white: 0.7))
+                            .frame(width: 28, height: 28)
+                    }
+                }
+
                 Button {
                     let txt = promptText
+                    let files = pendingAttachments
                     promptText = ""
-                    Task { await agent.send(txt, workspace: workspace, system: system) }
+                    pendingAttachments = []
+                    showSkillBrowser = false
+                    isPromptFocused = false
+                    Task {
+                        await agent.send(txt, attachedFiles: files, workspace: workspace, system: system)
+                    }
                 } label: {
                     Image(systemName: agent.isThinking ? "hourglass" : "arrow.up")
                         .font(.system(size: 14, weight: .semibold))
@@ -255,15 +437,39 @@ private struct AGAgentView: View {
                 .disabled(!canSend)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(Color(red: 0.08, green: 0.08, blue: 0.10))
         .cornerRadius(16)
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.10), lineWidth: 1))
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
+    }
+
+    private var apiKeySheet: some View {
+        NavigationStackCompat {
+            Form {
+                Section("Gemini API Key") {
+                    SecureField("AIza...", text: $keyDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Save Key") {
+                        agent.saveAPIKey(keyDraft)
+                        showKeySheet = false
+                    }
+                }
+            }
+            .navigationTitle("API Key")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { showKeySheet = false }
+                }
+            }
+        }
     }
 }
+
+// MARK: - Message Row & Markdown Renderer
 
 private struct AGMessageRow: View {
     let message: AGChatMessage
@@ -272,15 +478,30 @@ private struct AGMessageRow: View {
         if message.role == "user" {
             HStack {
                 Spacer(minLength: 44)
-                Text(message.text)
-                    .font(.system(size: 14.5))
-                    .foregroundColor(Color(white: 0.95))
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(Color(red: 0.12, green: 0.12, blue: 0.14))
-                    .cornerRadius(14)
-                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.08), lineWidth: 1))
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !message.attachedFiles.isEmpty {
+                        HStack(spacing: 4) {
+                            ForEach(message.attachedFiles, id: \.self) { path in
+                                Label((path as NSString).lastPathComponent, systemImage: "doc.text")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(Color(white: 0.8))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.white.opacity(0.08))
+                                    .cornerRadius(6)
+                            }
+                        }
+                    }
+                    Text(message.text)
+                        .font(.system(size: 14.5))
+                        .foregroundColor(Color(white: 0.96))
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color(red: 0.13, green: 0.13, blue: 0.16))
+                        .cornerRadius(14)
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.08), lineWidth: 1))
+                }
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {
@@ -288,66 +509,503 @@ private struct AGMessageRow: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(Array(Set(message.tools)).sorted(), id: \.self) { t in
-                                Text(t)
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundColor(Color(white: 0.72))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.white.opacity(0.06))
-                                    .cornerRadius(6)
+                                HStack(spacing: 4) {
+                                    Image(systemName: "wrench.and.screwdriver")
+                                        .font(.system(size: 9))
+                                    Text(t)
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                }
+                                .foregroundColor(Color(white: 0.72))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.06))
+                                .cornerRadius(6)
                             }
                         }
                     }
                 }
-                Text(message.text)
-                    .font(.system(size: 14.5))
-                    .foregroundColor(Color(white: 0.90))
-                    .textSelection(.enabled)
+                AGMarkdownView(markdown: message.text)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
 
+private enum AGMarkdownBlock: Identifiable {
+    case text(id: Int, content: String)
+    case code(id: Int, language: String, code: String)
+
+    var id: Int {
+        switch self {
+        case let .text(id, _): return id
+        case let .code(id, _, _): return id
+        }
+    }
+}
+
+private struct AGMarkdownView: View {
+    let markdown: String
+
+    private var blocks: [AGMarkdownBlock] {
+        var result: [AGMarkdownBlock] = []
+        let lines = markdown.components(separatedBy: "\n")
+        var textLines: [String] = []
+        var codeLines: [String] = []
+        var inCode = false
+        var codeLang = ""
+        var nextID = 0
+
+        func flushText() {
+            let joined = textLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                result.append(.text(id: nextID, content: joined))
+                nextID += 1
+            }
+            textLines.removeAll()
+        }
+
+        func flushCode() {
+            let joined = codeLines.joined(separator: "\n")
+            result.append(.code(id: nextID, language: codeLang, code: joined))
+            nextID += 1
+            codeLines.removeAll()
+            codeLang = ""
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCode {
+                    flushCode()
+                    inCode = false
+                } else {
+                    flushText()
+                    inCode = true
+                    codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                }
+            } else if inCode {
+                codeLines.append(line)
+            } else {
+                textLines.append(line)
+            }
+        }
+        if inCode {
+            flushCode()
+        } else {
+            flushText()
+        }
+        return result
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(blocks) { block in
+                switch block {
+                case let .text(_, content):
+                    AGRichTextBlock(text: content)
+                case let .code(_, language, code):
+                    AGCodeBlockView(language: language, code: code)
+                }
+            }
+        }
+    }
+}
+
+private struct AGRichTextBlock: View {
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, rawLine in
+                lineView(rawLine)
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    @ViewBuilder
+    private func lineView(_ rawLine: String) -> some View {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            Spacer().frame(height: 2)
+        } else if trimmed.hasPrefix("### ") {
+            inlineMarkdown(String(trimmed.dropFirst(4)))
+                .font(.system(size: 15.5, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.top, 4)
+        } else if trimmed.hasPrefix("## ") {
+            inlineMarkdown(String(trimmed.dropFirst(3)))
+                .font(.system(size: 16.5, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.top, 6)
+        } else if trimmed.hasPrefix("# ") {
+            inlineMarkdown(String(trimmed.dropFirst(2)))
+                .font(.system(size: 18, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.top, 6)
+        } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+            HStack(alignment: .top, spacing: 6) {
+                Text("•")
+                    .font(.system(size: 14.5, weight: .bold))
+                    .foregroundColor(Color(white: 0.65))
+                inlineMarkdown(String(trimmed.dropFirst(2)))
+                    .font(.system(size: 14.5))
+                    .foregroundColor(Color(white: 0.90))
+            }
+        } else if trimmed.hasPrefix("> ") {
+            HStack(spacing: 8) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.28))
+                    .frame(width: 3)
+                inlineMarkdown(String(trimmed.dropFirst(2)))
+                    .font(.system(size: 14))
+                    .foregroundColor(Color(white: 0.78))
+            }
+            .padding(.vertical, 2)
+        } else {
+            inlineMarkdown(rawLine)
+                .font(.system(size: 14.5))
+                .foregroundColor(Color(white: 0.90))
+        }
+    }
+
+    private func inlineMarkdown(_ input: String) -> Text {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let attr = try? AttributedString(markdown: input, options: options) {
+            return Text(attr)
+        }
+        return Text(input)
+    }
+}
+
+private struct AGCodeBlockView: View {
+    let language: String
+    let code: String
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language.isEmpty ? "code" : language)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(Color(white: 0.65))
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = code
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        copied = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        Text(copied ? "Copied" : "Copy")
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(copied ? .green : Color(white: 0.75))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.05))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundColor(Color(white: 0.92))
+                    .textSelection(.enabled)
+                    .padding(10)
+            }
+        }
+        .background(Color(red: 0.07, green: 0.07, blue: 0.09))
+        .cornerRadius(10)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.10), lineWidth: 1))
+    }
+}
+
+// MARK: - Chat Sessions Sheet
+
+private struct AGSessionListSheet: View {
+    @ObservedObject var agent: AntigravityAgentEngine
+    @Binding var isPresented: Bool
+    @State private var renamingSession: AGChatSession?
+    @State private var renameDraft = ""
+
+    var body: some View {
+        NavigationStackCompat {
+            List {
+                if agent.sessions.isEmpty {
+                    Text("No saved conversations yet.")
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(agent.sessions) { session in
+                        Button {
+                            agent.selectSession(session.id)
+                            isPresented = false
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(session.title)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                    Text("\(session.messages.count) msgs • \(session.model)")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                if session.id == agent.currentSessionID {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(.white)
+                                }
+                            }
+                        }
+                        .contextMenu {
+                            Button("Rename") {
+                                renameDraft = session.title
+                                renamingSession = session
+                            }
+                            Button("Delete", role: .destructive) {
+                                agent.deleteSession(session.id)
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        for idx in offsets {
+                            agent.deleteSession(agent.sessions[idx].id)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Chats")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { isPresented = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        agent.newChat()
+                        isPresented = false
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                    }
+                }
+            }
+            .alert("Rename Chat", isPresented: Binding(
+                get: { renamingSession != nil },
+                set: { if !$0 { renamingSession = nil } }
+            )) {
+                TextField("Title", text: $renameDraft)
+                Button("Save") {
+                    if let session = renamingSession {
+                        agent.renameSession(session.id, title: renameDraft)
+                    }
+                    renamingSession = nil
+                }
+                Button("Cancel", role: .cancel) { renamingSession = nil }
+            }
+        }
+    }
+}
+
+// MARK: - Workspace File Picker Sheet (Prompt Attachments)
+
+private struct AGWorkspacePickerSheet: View {
+    @ObservedObject var workspace: AntigravityWorkspace
+    @Binding var selectedPaths: [String]
+    @Binding var isPresented: Bool
+
+    @State private var query = ""
+    @State private var showImporter = false
+    @State private var statusMessage: String?
+
+    private var filteredFiles: [AGWorkspaceFile] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty { return workspace.allFiles }
+        return workspace.allFiles.filter { $0.relativePath.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        NavigationStackCompat {
+            List {
+                Section {
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Label("Import External File into Workspace", systemImage: "square.and.arrow.down")
+                            .foregroundColor(.white)
+                    }
+                }
+
+                if let msg = statusMessage {
+                    Section {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Section("Documents/Workspace (\(filteredFiles.count))") {
+                    if filteredFiles.isEmpty {
+                        Text("No matching files in Workspace.")
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(filteredFiles) { file in
+                            let isSelected = selectedPaths.contains(file.relativePath)
+                            Button {
+                                if isSelected {
+                                    selectedPaths.removeAll { $0 == file.relativePath }
+                                } else {
+                                    selectedPaths.append(file.relativePath)
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundColor(isSelected ? .white : .secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(file.name)
+                                            .font(.system(size: 14, design: .monospaced))
+                                            .foregroundColor(.white)
+                                        Text(file.relativePath)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $query, prompt: "Filter workspace files")
+            .navigationTitle("Attach Files")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { isPresented = false }
+                }
+            }
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                switch result {
+                case let .success(urls):
+                    var importedCount = 0
+                    for url in urls {
+                        if let rel = try? workspace.importExternalURL(url, into: "") {
+                            if !selectedPaths.contains(rel) {
+                                selectedPaths.append(rel)
+                            }
+                            importedCount += 1
+                        }
+                    }
+                    statusMessage = "Imported & attached \(importedCount) file(s)."
+                case let .failure(err):
+                    statusMessage = err.localizedDescription
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Workspace Files Tab
+
 private struct AGFilesView: View {
     @ObservedObject var workspace: AntigravityWorkspace
+    let onAttachToAgent: (String) -> Void
+
     @State private var selectedFile: AGWorkspaceFile?
     @State private var fileContent = ""
     @State private var showNewFileAlert = false
     @State private var newFileName = ""
+    @State private var showNewFolderAlert = false
+    @State private var newFolderName = ""
+    @State private var showImporter = false
+    @State private var alertMessage: String?
 
     var body: some View {
         NavigationStackCompat {
             List {
                 if !workspace.currentRelativePath.isEmpty {
-                    Button("..") {
+                    Button(".. (\(workspace.currentRelativePath))") {
                         workspace.currentRelativePath = (workspace.currentRelativePath as NSString).deletingLastPathComponent
                         workspace.refresh()
                     }
-                    .font(.system(size: 14, design: .monospaced))
+                    .font(.system(size: 13.5, design: .monospaced))
+                    .foregroundColor(Color(white: 0.78))
                     .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
+                }
+
+                if workspace.files.isEmpty {
+                    Text("Workspace is empty. Import files or tap + to create one.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
                 }
 
                 ForEach(workspace.files) { item in
                     Button {
-                        if item.isDirectory {
-                            workspace.currentRelativePath = item.relativePath
-                            workspace.refresh()
-                        } else {
-                            fileContent = (try? workspace.readFile(item.relativePath)) ?? ""
-                            selectedFile = item
-                        }
+                        handleTap(item)
                     } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: item.isDirectory ? "folder.fill" : "doc.text")
-                                .foregroundColor(item.isDirectory ? Color(white: 0.8) : .secondary)
-                            Text(item.name)
-                                .font(.system(size: 14, design: .monospaced))
-                                .foregroundColor(.white)
+                            Image(systemName: iconName(for: item))
+                                .foregroundColor(item.isDirectory ? Color(white: 0.85) : (item.isArchive ? .orange : .secondary))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name)
+                                    .font(.system(size: 14, design: .monospaced))
+                                    .foregroundColor(.white)
+                                if !item.isDirectory {
+                                    Text(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
                             Spacer()
+                            if item.isArchive {
+                                Text("UNZIP")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.orange)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(Color.orange.opacity(0.15))
+                                    .cornerRadius(5)
+                            }
                         }
                     }
                     .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
+                    .contextMenu {
+                        if !item.isDirectory {
+                            Button {
+                                onAttachToAgent(item.relativePath)
+                            } label: {
+                                Label("Attach to Agent Prompt", systemImage: "paperclip")
+                            }
+                        }
+                        if item.isArchive {
+                            Button {
+                                extract(item)
+                            } label: {
+                                Label("Extract Archive", systemImage: "archivebox")
+                            }
+                        }
+                        Button(role: .destructive) {
+                            try? workspace.deleteItem(item.relativePath)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            try? workspace.deleteItem(item.relativePath)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
                 }
             }
             .listStyle(.insetGrouped)
@@ -355,10 +1013,45 @@ private struct AGFilesView: View {
             .background(Color(red: 0.03, green: 0.03, blue: 0.04))
             .navigationTitle("Workspace")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showNewFileAlert = true } label: {
-                        Image(systemName: "doc.badge.plus")
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
                     }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 14) {
+                        Button { showNewFolderAlert = true } label: {
+                            Image(systemName: "folder.badge.plus")
+                        }
+                        Button { showNewFileAlert = true } label: {
+                            Image(systemName: "doc.badge.plus")
+                        }
+                    }
+                }
+            }
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                switch result {
+                case let .success(urls):
+                    var imported: [String] = []
+                    for url in urls {
+                        do {
+                            let rel = try workspace.importExternalURL(url, into: workspace.currentRelativePath)
+                            imported.append((rel as NSString).lastPathComponent)
+                        } catch {
+                            alertMessage = error.localizedDescription
+                        }
+                    }
+                    if !imported.isEmpty {
+                        alertMessage = "Imported: \(imported.joined(separator: ", "))"
+                    }
+                case let .failure(err):
+                    alertMessage = err.localizedDescription
                 }
             }
             .sheet(item: $selectedFile) { file in
@@ -393,6 +1086,74 @@ private struct AGFilesView: View {
                 }
                 Button("Cancel", role: .cancel) { newFileName = "" }
             }
+            .alert("New Folder", isPresented: $showNewFolderAlert) {
+                TextField("folder_name", text: $newFolderName)
+                    .textInputAutocapitalization(.never)
+                Button("Create") {
+                    let path = workspace.currentRelativePath.isEmpty
+                        ? newFolderName
+                        : "\(workspace.currentRelativePath)/\(newFolderName)"
+                    try? workspace.createDirectory(path)
+                    newFolderName = ""
+                }
+                Button("Cancel", role: .cancel) { newFolderName = "" }
+            }
+            .alert("Workspace", isPresented: Binding(
+                get: { alertMessage != nil },
+                set: { if !$0 { alertMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { alertMessage = nil }
+            } message: {
+                Text(alertMessage ?? "")
+            }
+        }
+    }
+
+    private func iconName(for item: AGWorkspaceFile) -> String {
+        if item.isDirectory { return "folder.fill" }
+        if item.isArchive { return "doc.zipper" }
+        return "doc.text"
+    }
+
+    private func handleTap(_ item: AGWorkspaceFile) {
+        if item.isDirectory {
+            workspace.currentRelativePath = item.relativePath
+            workspace.refresh()
+        } else if item.isArchive {
+            extract(item)
+        } else if let text = try? workspace.readFile(item.relativePath) {
+            fileContent = text
+            selectedFile = item
+        } else {
+            alertMessage = "Binary file cannot be opened in text editor. Long-press to attach to Agent."
+        }
+    }
+
+    private func extract(_ item: AGWorkspaceFile) {
+        do {
+            let dest = try workspace.extractArchive(item.relativePath)
+            alertMessage = "Extracted to \(dest)/"
+        } catch {
+            alertMessage = "Extract failed: \(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - Compatibility Helpers
+
+private struct AGPromptTextField: View {
+    @Binding var text: String
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            TextField("Ask anything, / for skills...", text: $text, axis: .vertical)
+                .lineLimit(1...5)
+                .font(.system(size: 14.5))
+                .foregroundColor(.white)
+        } else {
+            TextField("Ask anything, / for skills...", text: $text)
+                .font(.system(size: 14.5))
+                .foregroundColor(.white)
         }
     }
 }
@@ -401,6 +1162,16 @@ private struct HideScrollContentBackgroundModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 16.0, *) {
             content.scrollContentBackground(.hidden)
+        } else {
+            content
+        }
+    }
+}
+
+private struct ScrollDismissesKeyboardCompatModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.scrollDismissesKeyboard(.interactively)
         } else {
             content
         }

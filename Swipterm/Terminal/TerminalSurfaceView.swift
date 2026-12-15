@@ -190,7 +190,9 @@ struct TerminalSurfaceView: View {
                 guard let self, window != nil, needsFocusSync else { return }
                 needsFocusSync = false
                 guard wantsFocus != isFirstResponder else { return }
-                _ = wantsFocus ? becomeFirstResponder() : resignFirstResponder()
+                if !wantsFocus {
+                    _ = resignFirstResponder()
+                }
             }
         }
 

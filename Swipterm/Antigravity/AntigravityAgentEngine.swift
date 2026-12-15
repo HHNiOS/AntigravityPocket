@@ -2,17 +2,48 @@ import Combine
 import Foundation
 import SwiptermKit
 
-struct AGChatMessage: Identifiable, Equatable {
-    let id: UUID = UUID()
+struct AGChatMessage: Identifiable, Codable, Equatable {
+    let id: UUID
     let role: String
     var text: String
     var tools: [String]
+    var attachedFiles: [String]
+    var timestamp: Date
+
+    init(
+        id: UUID = UUID(),
+        role: String,
+        text: String,
+        tools: [String] = [],
+        attachedFiles: [String] = [],
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.tools = tools
+        self.attachedFiles = attachedFiles
+        self.timestamp = timestamp
+    }
+}
+
+struct AGChatSession: Identifiable, Codable, Equatable {
+    let id: UUID
+    var title: String
+    var createdAt: Date
+    var updatedAt: Date
+    var model: String
+    var messages: [AGChatMessage]
+    var historyData: Data
 }
 
 @MainActor
 final class AntigravityAgentEngine: ObservableObject {
+    @Published var sessions: [AGChatSession] = []
+    @Published var currentSessionID: UUID?
     @Published var messages: [AGChatMessage] = []
     @Published var isThinking = false
+    @Published var activeToolName: String?
     @Published var errorMessage: String?
     @Published var selectedModel: String = "gemini-4-hydrogen-medium"
     @Published var apiKey: String = AGKeychain.load(account: "gemini_api_key")
@@ -25,6 +56,22 @@ final class AntigravityAgentEngine: ObservableObject {
     ]
 
     private var historyContents: [[String: Any]] = []
+    private let sessionsFileURL: URL
+
+    init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("Antigravity", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.sessionsFileURL = dir.appendingPathComponent("sessions.json")
+        loadSessions()
+    }
+
+    var currentSessionTitle: String {
+        if let id = currentSessionID, let session = sessions.first(where: { $0.id == id }) {
+            return session.title
+        }
+        return "New Chat"
+    }
 
     func saveAPIKey(_ key: String) {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -61,15 +108,154 @@ final class AntigravityAgentEngine: ObservableObject {
         }
     }
 
-    func resetChat() {
-        messages.removeAll()
-        historyContents.removeAll()
+    // MARK: - Session Management
+
+    func newChat() {
+        persistCurrentSession()
+        let session = AGChatSession(
+            id: UUID(),
+            title: "New Chat",
+            createdAt: Date(),
+            updatedAt: Date(),
+            model: selectedModel,
+            messages: [],
+            historyData: Data("[]".utf8)
+        )
+        sessions.insert(session, at: 0)
+        currentSessionID = session.id
+        messages = []
+        historyContents = []
         errorMessage = nil
+        saveSessionsToDisk()
     }
 
-    func send(_ prompt: String, workspace: AntigravityWorkspace, system: LinuxSystem) async {
+    func selectSession(_ id: UUID) {
+        guard id != currentSessionID else { return }
+        persistCurrentSession()
+        guard let session = sessions.first(where: { $0.id == id }) else { return }
+        currentSessionID = session.id
+        messages = session.messages
+        selectedModel = session.model
+        errorMessage = nil
+        if let decoded = try? JSONSerialization.jsonObject(with: session.historyData) as? [[String: Any]] {
+            historyContents = decoded
+        } else {
+            historyContents = []
+        }
+    }
+
+    func deleteSession(_ id: UUID) {
+        sessions.removeAll { $0.id == id }
+        if currentSessionID == id {
+            if let next = sessions.first {
+                currentSessionID = next.id
+                messages = next.messages
+                selectedModel = next.model
+                if let decoded = try? JSONSerialization.jsonObject(with: next.historyData) as? [[String: Any]] {
+                    historyContents = decoded
+                } else {
+                    historyContents = []
+                }
+            } else {
+                currentSessionID = nil
+                messages = []
+                historyContents = []
+            }
+        }
+        errorMessage = nil
+        saveSessionsToDisk()
+    }
+
+    func renameSession(_ id: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[idx].title = trimmed
+        sessions[idx].updatedAt = Date()
+        saveSessionsToDisk()
+    }
+
+    func resetChat() {
+        newChat()
+    }
+
+    private func ensureActiveSession(firstPrompt: String) {
+        if currentSessionID == nil || !sessions.contains(where: { $0.id == currentSessionID }) {
+            let title = Self.deriveTitle(from: firstPrompt)
+            let session = AGChatSession(
+                id: UUID(),
+                title: title,
+                createdAt: Date(),
+                updatedAt: Date(),
+                model: selectedModel,
+                messages: [],
+                historyData: Data("[]".utf8)
+            )
+            sessions.insert(session, at: 0)
+            currentSessionID = session.id
+        } else if let id = currentSessionID,
+                  let idx = sessions.firstIndex(where: { $0.id == id }),
+                  sessions[idx].messages.isEmpty,
+                  sessions[idx].title == "New Chat" {
+            sessions[idx].title = Self.deriveTitle(from: firstPrompt)
+        }
+    }
+
+    private func persistCurrentSession() {
+        guard let id = currentSessionID,
+              let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[idx].messages = messages
+        sessions[idx].model = selectedModel
+        sessions[idx].updatedAt = Date()
+        if let encoded = try? JSONSerialization.data(withJSONObject: historyContents) {
+            sessions[idx].historyData = encoded
+        }
+        sessions.sort { $0.updatedAt > $1.updatedAt }
+        saveSessionsToDisk()
+    }
+
+    private func loadSessions() {
+        guard let data = try? Data(contentsOf: sessionsFileURL),
+              let decoded = try? JSONDecoder().decode([AGChatSession].self, from: data),
+              !decoded.isEmpty else {
+            return
+        }
+        sessions = decoded.sorted { $0.updatedAt > $1.updatedAt }
+        if let first = sessions.first {
+            currentSessionID = first.id
+            messages = first.messages
+            if !first.model.isEmpty {
+                selectedModel = first.model
+            }
+            if let hist = try? JSONSerialization.jsonObject(with: first.historyData) as? [[String: Any]] {
+                historyContents = hist
+            }
+        }
+    }
+
+    private func saveSessionsToDisk() {
+        guard let data = try? JSONEncoder().encode(sessions) else { return }
+        try? data.write(to: sessionsFileURL, options: .atomic)
+    }
+
+    private static func deriveTitle(from prompt: String) -> String {
+        let singleLine = prompt
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if singleLine.isEmpty { return "New Chat" }
+        if singleLine.count <= 36 { return singleLine }
+        return String(singleLine.prefix(36)) + "..."
+    }
+
+    // MARK: - Messaging & Tool Calling
+
+    func send(
+        _ prompt: String,
+        attachedFiles: [String] = [],
+        workspace: AntigravityWorkspace,
+        system: LinuxSystem
+    ) async {
         let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !isThinking else { return }
+        guard (!clean.isEmpty || !attachedFiles.isEmpty), !isThinking else { return }
         guard !apiKey.isEmpty else {
             errorMessage = "Tap the key icon above to set your Gemini API Key."
             return
@@ -77,14 +263,25 @@ final class AntigravityAgentEngine: ObservableObject {
 
         errorMessage = nil
         isThinking = true
-        defer { isThinking = false }
+        activeToolName = nil
+        defer {
+            isThinking = false
+            activeToolName = nil
+            persistCurrentSession()
+        }
 
-        messages.append(AGChatMessage(role: "user", text: clean, tools: []))
-        historyContents.append(["role": "user", "parts": [["text": clean]]])
+        let displayPrompt = clean.isEmpty ? "Analyze attached files." : clean
+        ensureActiveSession(firstPrompt: displayPrompt)
+
+        messages.append(AGChatMessage(role: "user", text: displayPrompt, tools: [], attachedFiles: attachedFiles))
+
+        let enrichedPrompt = buildEnrichedPrompt(displayPrompt, attachedFiles: attachedFiles, workspace: workspace)
+        historyContents.append(["role": "user", "parts": [["text": enrichedPrompt]]])
+        persistCurrentSession()
 
         var activeTools: [String] = []
 
-        for _ in 0..<10 {
+        for _ in 0..<12 {
             do {
                 let response = try await callGemini(workspace: workspace)
                 guard let candidates = response["candidates"] as? [[String: Any]],
@@ -118,6 +315,7 @@ final class AntigravityAgentEngine: ObservableObject {
                 var responseParts: [[String: Any]] = []
                 for call in functionCalls {
                     activeTools.append(call.name)
+                    activeToolName = call.name
                     let result = await executeTool(name: call.name, args: call.args, workspace: workspace, system: system)
                     responseParts.append([
                         "functionResponse": [
@@ -132,6 +330,47 @@ final class AntigravityAgentEngine: ObservableObject {
                 return
             }
         }
+    }
+
+    private func buildEnrichedPrompt(
+        _ prompt: String,
+        attachedFiles: [String],
+        workspace: AntigravityWorkspace
+    ) -> String {
+        var blocks: [String] = [prompt]
+
+        let tokens = prompt.split(whereSeparator: { $0.isWhitespace })
+        let matchedSkills = workspace.skills.filter { skill in
+            tokens.contains { $0 == "/\(skill.name)" }
+        }
+        if !matchedSkills.isEmpty {
+            for skill in matchedSkills {
+                blocks.append("""
+                <invoked_skill name="\(skill.name)">
+                \(skill.body)
+                </invoked_skill>
+                """)
+            }
+        }
+
+        if !attachedFiles.isEmpty {
+            for relPath in attachedFiles {
+                if let content = try? workspace.readFile(relPath) {
+                    let clipped = content.count > 24000
+                        ? String(content.prefix(24000)) + "\n...[truncated]"
+                        : content
+                    blocks.append("""
+                    <attached_file path="\(relPath)">
+                    \(clipped)
+                    </attached_file>
+                    """)
+                } else {
+                    blocks.append("<attached_file path=\"\(relPath)\">[Binary or non-UTF8 file in Documents/Workspace/\(relPath)]</attached_file>")
+                }
+            }
+        }
+
+        return blocks.joined(separator: "\n\n")
     }
 
     private func executeTool(
@@ -164,6 +403,10 @@ final class AntigravityAgentEngine: ObservableObject {
                 let query = args["query"] as? String ?? ""
                 let hits = workspace.searchFiles(query: query)
                 return hits.isEmpty ? "No matches." : hits.joined(separator: "\n")
+            case "extract_archive":
+                let path = args["path"] as? String ?? ""
+                let dest = try workspace.extractArchive(path)
+                return "Extracted \(path) -> \(dest)"
             case "run_command":
                 let cmd = args["command"] as? String ?? ""
                 return await runInUbuntu(cmd, system: system)
@@ -231,7 +474,7 @@ final class AntigravityAgentEngine: ObservableObject {
         \(workspace.rulesContent)
         Available custom skills in .agent/skills:
         \(skillList.isEmpty ? "(none)" : skillList)
-        Use list_dir/read_file/write_file/edit_file/search_files for Documents/Workspace, and run_command to execute inside Ubuntu.
+        Use list_dir/read_file/write_file/edit_file/search_files/extract_archive for Documents/Workspace, and run_command to execute inside Ubuntu.
         """
 
         let body: [String: Any] = [
@@ -240,7 +483,7 @@ final class AntigravityAgentEngine: ObservableObject {
             "tools": [["functionDeclarations": toolDeclarations]]
         ]
 
-        var req = URLRequest(url: url, timeoutInterval: 45)
+        var req = URLRequest(url: url, timeoutInterval: 60)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -307,6 +550,15 @@ final class AntigravityAgentEngine: ObservableObject {
                     "type": "OBJECT",
                     "properties": ["query": ["type": "STRING"]],
                     "required": ["query"]
+                ]
+            ],
+            [
+                "name": "extract_archive",
+                "description": "Extract a .zip or .tar archive inside Documents/Workspace.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": ["path": ["type": "STRING"]],
+                    "required": ["path"]
                 ]
             ],
             [
