@@ -57,26 +57,26 @@ enum HostModalPresenter {
             popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 0, height: 0)
             popover.permittedArrowDirections = []
         }
-        let state = ModalContinuation<(any Error)?>()
+        let state = ModalContinuation()
         activity.completionWithItemsHandler = { _, _, _, error in
             MainActor.assumeIsolated {
-                state.finish(error)
+                state.finish(error as (any Error)?)
             }
         }
         let dismissal = DismissalCoordinator {
-            state.finish(nil)
+            state.finish(nil as (any Error)?)
         }
         objc_setAssociatedObject(activity, &associatedCoordinatorKey, dismissal, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         activity.presentationController?.delegate = dismissal
-        let error = await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+        let error: (any Error)? = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<(any Error)?, Never>) in
                 state.attach(continuation)
                 presenter.present(activity, animated: true)
             }
         } onCancel: {
             Task { @MainActor in
                 activity.presentingViewController?.dismiss(animated: true)
-                state.finish(CancellationError())
+                state.finish(CancellationError() as (any Error)?)
             }
         }
         if let error {
@@ -97,22 +97,22 @@ enum HostModalPresenter {
         case .openFolder:
             picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
         }
-        let state = ModalContinuation<Result<[URL]?, any Error>>()
+        let state = ModalContinuation()
         let coordinator = DocumentPickerCoordinator { urls in
-            state.finish(.success(urls))
+            state.finish(Result<[URL]?, any Error>.success(urls))
         }
         objc_setAssociatedObject(picker, &associatedCoordinatorKey, coordinator, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         picker.delegate = coordinator
         picker.presentationController?.delegate = coordinator
-        let result = await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+        let result: Result<[URL]?, any Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Result<[URL]?, any Error>, Never>) in
                 state.attach(continuation)
                 presenter.present(picker, animated: true)
             }
         } onCancel: {
             Task { @MainActor in
                 picker.presentingViewController?.dismiss(animated: true)
-                state.finish(.failure(CancellationError()))
+                state.finish(Result<[URL]?, any Error>.failure(CancellationError()))
             }
         }
         return try result.get()
@@ -125,22 +125,22 @@ enum HostModalPresenter {
         configuration.selectionLimit = allowsMultipleSelection ? 0 : 1
         configuration.filter = .any(of: [.images, .videos])
         let picker = PHPickerViewController(configuration: configuration)
-        let state = ModalContinuation<Result<[PickedPhotoProvider]?, any Error>>()
+        let state = ModalContinuation()
         let coordinator = PhotoPickerCoordinator { providers in
-            state.finish(.success(providers))
+            state.finish(Result<[PickedPhotoProvider]?, any Error>.success(providers))
         }
         objc_setAssociatedObject(picker, &associatedCoordinatorKey, coordinator, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         picker.delegate = coordinator
         picker.presentationController?.delegate = coordinator
-        let result = await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+        let result: Result<[PickedPhotoProvider]?, any Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Result<[PickedPhotoProvider]?, any Error>, Never>) in
                 state.attach(continuation)
                 presenter.present(picker, animated: true)
             }
         } onCancel: {
             Task { @MainActor in
                 picker.presentingViewController?.dismiss(animated: true)
-                state.finish(.failure(CancellationError()))
+                state.finish(Result<[PickedPhotoProvider]?, any Error>.failure(CancellationError()))
             }
         }
         return try result.get()
@@ -160,27 +160,27 @@ enum HostModalPresenter {
 }
 
 @MainActor
-private final class ModalContinuation<Value: Sendable> {
-    private var continuation: CheckedContinuation<Value, Never>?
-    private var resolved: Value?
+private final class ModalContinuation {
+    private var resume: ((Any) -> Void)?
+    private var resolved: Any?
     private var completed = false
 
-    func attach(_ continuation: CheckedContinuation<Value, Never>) {
+    func attach<Value: Sendable>(_ continuation: CheckedContinuation<Value, Never>) {
         if completed {
-            let value = resolved!
+            let value = resolved as! Value
             resolved = nil
             continuation.resume(returning: value)
         } else {
-            self.continuation = continuation
+            resume = { continuation.resume(returning: $0 as! Value) }
         }
     }
 
-    func finish(_ value: Value) {
+    func finish<Value: Sendable>(_ value: Value) {
         guard !completed else { return }
         completed = true
-        if let continuation {
-            self.continuation = nil
-            continuation.resume(returning: value)
+        if let resume {
+            self.resume = nil
+            resume(value)
         } else {
             resolved = value
         }
