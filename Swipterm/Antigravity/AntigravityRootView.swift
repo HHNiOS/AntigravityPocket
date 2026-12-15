@@ -1812,35 +1812,36 @@ private struct AGPhotoPickerSheet: UIViewControllerRepresentable {
         }
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            guard !results.isEmpty else {
-                Task { @MainActor in parent.dismiss() }
-                return
-            }
             let providers = results.map(\.itemProvider).filter { $0.canLoadObject(ofClass: UIImage.self) }
             guard !providers.isEmpty else {
-                Task { @MainActor in parent.dismiss() }
+                parent.dismiss()
                 return
             }
-            let group = DispatchGroup()
-            var collected: [Data] = []
-            let lock = NSLock()
-            for provider in providers {
-                group.enter()
-                provider.loadObject(ofClass: UIImage.self) { object, _ in
-                    defer { group.leave() }
-                    guard let image = object as? UIImage,
-                          let jpeg = Self.compressedJPEG(from: image) else { return }
-                    lock.lock()
-                    collected.append(jpeg)
-                    lock.unlock()
+            let parent = self.parent
+            Task { @MainActor in
+                var collected: [Data] = []
+                for provider in providers {
+                    if let data = await Self.loadCompressedJPEG(from: provider) {
+                        collected.append(data)
+                    }
                 }
-            }
-            group.notify(queue: .main) { [weak self] in
-                guard let self else { return }
                 if !collected.isEmpty {
-                    self.parent.onPick(collected)
+                    parent.onPick(collected)
                 }
-                self.parent.dismiss()
+                parent.dismiss()
+            }
+        }
+
+        private nonisolated static func loadCompressedJPEG(from provider: NSItemProvider) async -> Data? {
+            await withCheckedContinuation { continuation in
+                provider.loadObject(ofClass: UIImage.self) { object, _ in
+                    guard let image = object as? UIImage,
+                          let jpeg = compressedJPEG(from: image) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: jpeg)
+                }
             }
         }
 
