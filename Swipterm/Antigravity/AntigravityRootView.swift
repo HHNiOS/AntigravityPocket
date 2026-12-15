@@ -1,6 +1,7 @@
 import Perception
 import PhotosUI
 import SwiftUI
+import SwiptermKit
 import UIKit
 import UniformTypeIdentifiers
 
