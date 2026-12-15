@@ -25,6 +25,8 @@ struct AntigravityRootView: View {
     @StateObject private var agent = AntigravityAgentEngine()
     @State private var selectedTab = 0
     @State private var pendingAttachments: [String] = []
+    @State private var pendingPromptText: String = ""
+    @State private var pendingIDEFile: (path: String, source: IDEWorkspaceSource)?
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -35,7 +37,8 @@ struct AntigravityRootView: View {
                 sessionManager: sessionManager,
                 selectedTab: $selectedTab,
                 showSettings: $showSettings,
-                pendingAttachments: $pendingAttachments
+                pendingAttachments: $pendingAttachments,
+                pendingPromptText: $pendingPromptText
             )
             .tabItem {
                 Label(AGL10n.t("Agent", "Trợ lý"), systemImage: "sparkles")
@@ -51,6 +54,10 @@ struct AntigravityRootView: View {
                         pendingAttachments.append(relPath)
                     }
                     selectedTab = 0
+                },
+                onOpenInIDE: { path, source in
+                    pendingIDEFile = (path, source)
+                    selectedTab = 2
                 }
             )
             .tabItem {
@@ -58,11 +65,29 @@ struct AntigravityRootView: View {
             }
             .tag(1)
 
+            AntigravityIDEView(
+                agent: agent,
+                workspace: workspace,
+                system: services.system,
+                pendingIDEFile: $pendingIDEFile,
+                onSendToAgent: { path, note in
+                    if !pendingAttachments.contains(path) {
+                        pendingAttachments.append(path)
+                    }
+                    pendingPromptText = note
+                    selectedTab = 0
+                }
+            )
+            .tabItem {
+                Label("IDE", systemImage: "chevron.left.forwardslash.chevron.right")
+            }
+            .tag(2)
+
             TerminalContainerView(sessionManager: sessionManager, showSettings: $showSettings)
                 .tabItem {
                     Label("Terminal", systemImage: "terminal")
                 }
-                .tag(2)
+                .tag(3)
         }
         .tint(.white)
         .preferredColorScheme(.dark)
@@ -82,6 +107,7 @@ private struct AGAgentView: View {
     @Binding var selectedTab: Int
     @Binding var showSettings: Bool
     @Binding var pendingAttachments: [String]
+    @Binding var pendingPromptText: String
 
     @State private var promptText = ""
     @State private var showKeySheet = false
@@ -237,7 +263,7 @@ private struct AGAgentView: View {
                             command: "export PATH=\"$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:/run/host-bin:$PATH\"; command -v agy >/dev/null 2>&1 || curl -fsSL https://antigravity.google/cli/install.sh | bash; exec agy"
                         )
                         sessionManager.addSession(shortcut: shortcut)
-                        selectedTab = 2
+                        selectedTab = 3
                     },
                     onOpenOAuthTerminal: {
                         showKeySheet = false
@@ -247,7 +273,7 @@ private struct AGAgentView: View {
                             command: "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:$PATH\"; command -v opencode >/dev/null 2>&1 || curl -fsSL https://opencode.ai/install | bash; exec opencode auth login"
                         )
                         sessionManager.addSession(shortcut: shortcut)
-                        selectedTab = 2
+                        selectedTab = 3
                     }
                 )
             }
@@ -274,6 +300,16 @@ private struct AGAgentView: View {
                 AGPhotoPickerSheet { pickedData in
                     pendingImages.append(contentsOf: pickedData)
                 }
+            }
+            .onChangeCompat(of: pendingPromptText) { newText in
+                let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                if promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    promptText = trimmed
+                } else {
+                    promptText += "\n" + trimmed
+                }
+                pendingPromptText = ""
             }
         }
     }
@@ -1175,7 +1211,7 @@ private struct AGPocketTheosSheet: View {
                             command: "[ -r /etc/profile.d/pocket-theos.sh ] && . /etc/profile.d/pocket-theos.sh; mkdir -p \"$HOME/projects\" && cd \"$HOME/projects\"; pocket-theos help; exec \"${SHELL:-/bin/bash}\" -l"
                         )
                         sessionManager.addSession(shortcut: shortcut)
-                        selectedTab = 2
+                        selectedTab = 3
                     } label: {
                         Label("Open PocketTheos in Terminal", systemImage: "terminal")
                             .foregroundColor(.secondary)
@@ -1738,6 +1774,7 @@ private struct AGFilesView: View {
     let system: LinuxSystem
     @ObservedObject var agent: AntigravityAgentEngine
     let onAttachToAgent: (String) -> Void
+    let onOpenInIDE: (String, IDEWorkspaceSource) -> Void
 
     @State private var mode: AGFileMode = .ubuntu
     @State private var ubuntuPath: String = ""
@@ -1840,6 +1877,11 @@ private struct AGFilesView: View {
                         .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
                         .contextMenu {
                             if !item.isDirectory {
+                                Button {
+                                    onOpenInIDE(item.relativePath, mode == .ubuntu ? .ubuntu : .workspace)
+                                } label: {
+                                    Label(AGL10n.t("Open in IDE", "Mở trong IDE"), systemImage: "chevron.left.forwardslash.chevron.right")
+                                }
                                 Button {
                                     onAttachToAgent(item.relativePath)
                                 } label: {
