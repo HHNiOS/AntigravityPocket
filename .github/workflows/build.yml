@@ -1,0 +1,41 @@
+name: Build AntigravityPocket IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Sideload Archive
+        run: |
+          xcodebuild -project Swipterm.xcodeproj \
+            -scheme Swipterm \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            -archivePath build/AntigravityPocket.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            SWIPTERM_BUILD_CONDITION=SIDELOAD \
+            archive
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p build/Payload
+          cp -r build/AntigravityPocket.xcarchive/Products/Applications/*.app build/Payload/
+          cd build && zip -r AntigravityPocket-unsigned.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntigravityPocket-unsigned-ipa
+          path: build/AntigravityPocket-unsigned.ipa

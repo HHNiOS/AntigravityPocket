@@ -1,0 +1,39 @@
+import SwiftUI
+
+struct LegacyTabDrop: DropDelegate {
+    let edgeScroller: TabEdgeScroller
+    let sessionManager: TerminalSessionManager
+    let spacing: CGFloat
+    let layoutDirection: LayoutDirection
+
+    func dropEntered(info: DropInfo) {
+        edgeScroller.update(at: info.location)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        edgeScroller.update(at: info.location)
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info _: DropInfo) {
+        edgeScroller.stop()
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        defer { edgeScroller.stop() }
+        let providers = info.itemProviders(for: [SessionDrag.contentType])
+        let order = sessionManager.sessions.map(\.id)
+        let width = edgeScroller.contentWidth
+
+        let x = layoutDirection == .rightToLeft ? width - info.location.x : info.location.x
+        let pitch = (width + spacing) / CGFloat(order.count)
+        let target = Int(min(max((x + spacing / 2) / pitch, 0), CGFloat(order.count - 1)))
+
+        SessionDrag.load(from: providers) { dragged in
+            withAnimation {
+                _ = sessionManager.moveSessions(dragged, onto: order[target])
+            }
+        }
+        return true
+    }
+}

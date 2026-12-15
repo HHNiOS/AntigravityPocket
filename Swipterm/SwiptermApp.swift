@@ -1,0 +1,129 @@
+import Perception
+import SwiftUI
+
+@main
+enum SwiptermMain {
+    static func main() {
+        #if DEBUG || SIDELOAD
+            HostExecution.runTerminalHelperIfNeeded()
+        #endif
+        #if (DEBUG || SIDELOAD) && !targetEnvironment(simulator)
+            UnsandboxedPlatform.removeMemoryLimit()
+            SwiptJIT.enableUnsandboxedJIT()
+        #endif
+        SwiptermApp.main()
+    }
+}
+
+struct SwiptermApp: App {
+    @State private var services = AppServices()
+
+    var body: some Scene {
+        WindowGroup {
+            Group {
+                #if SWIPTERM_STORE_SCREENSHOTS && targetEnvironment(simulator)
+                    StoreScreenshotBatch { ContentView(services: services) }
+                #else
+                    ContentView(services: services)
+                #endif
+            }
+            .environment(services.system)
+            .environment(services.containers)
+            .environment(services.powerUsage)
+            .environment(services.settings)
+            .environment(services.catalog)
+            .environment(services.fonts)
+            .environment(services.hostMounts)
+            .environment(services.location)
+            #if DEBUG || SIDELOAD
+                .environment(services.jit)
+            #endif
+        }
+    }
+}
+
+private struct ContentView: View {
+    let services: AppServices
+
+    @State private var setupDraft = SetupDraft()
+    @State private var showSettings = false
+
+    #if SWIPTERM_STORE_SCREENSHOTS && targetEnvironment(simulator)
+        @Environment(\.locale) private var screenshotLocale
+    #endif
+
+    var body: some View {
+        WithPerceptionTracking {
+            let system = services.system
+            let sessionManager = services.sessionManager!
+            let containers = services.containers
+            let creation = containers.creations.first
+            Group {
+                switch system.state {
+                case .checking:
+                    Color.clear
+                case .setup:
+                    NavigationStackCompat {
+                        if let creation {
+                            ProvisioningView(creation: creation)
+                                .id(creation.attempt)
+                        } else {
+                            SetupView(draft: $setupDraft) { _ in }
+                        }
+                    }
+                    #if SWIPTERM_STORE_SCREENSHOTS && targetEnvironment(simulator)
+                    .id(screenshotLocale)
+                    #endif
+                case .booting, .running, .shuttingDown, .halted, .failed:
+                    AntigravityRootView(services: services, sessionManager: sessionManager, showSettings: $showSettings)
+                }
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsView { showSettings = false }
+            }
+            .modifier(KeepScreenAwakeModifier(
+                isRequired: system.state == .shuttingDown || containers.creations.contains { $0.state == .running } || !containers.exportProgress.isEmpty
+            ))
+            .modifier(OpenURLPromptModifier())
+            .modifier(BootFailurePromptModifier())
+            .onChangeCompat(of: system.state) { state in
+                switch state {
+                case .running:
+                    setupDraft = SetupDraft()
+                case .setup, .shuttingDown, .failed:
+                    showSettings = false
+                default:
+                    break
+                }
+            }
+            #if !SWIPTERM_STORE_SCREENSHOTS || !targetEnvironment(simulator)
+            .task {
+                system.onWillShutdown = {
+                    sessionManager.closeAll()
+                }
+                #if DEBUG || SIDELOAD
+                    services.jit.refresh()
+                #endif
+                await services.fonts.bootstrap()
+                system.bootstrap()
+            }
+            #endif
+            #if (DEBUG || SIDELOAD) && (!SWIPTERM_STORE_SCREENSHOTS || !targetEnvironment(simulator))
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                services.jit.refresh()
+            }
+            #endif
+        }
+    }
+}
+
+private struct KeepScreenAwakeModifier: ViewModifier {
+    let isRequired: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onChangeCompat(of: isRequired, initial: true) { keepsAwake in
+                UIApplication.shared.isIdleTimerDisabled = keepsAwake
+            }
+    }
+}
