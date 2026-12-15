@@ -81,7 +81,7 @@ struct ReorderableSessionStack<Content: View>: View {
 
 nonisolated struct SessionDrag: Codable {
     let id: UUID
-    static let contentType = UTType(exportedAs: "io.nekohasekai.swipterm.session", conformingTo: .item)
+    static let contentType = UTType(exportedAs: "com.astrix.astrapocket.session", conformingTo: .item)
 
     var itemProvider: NSItemProvider {
         let provider = NSItemProvider()
