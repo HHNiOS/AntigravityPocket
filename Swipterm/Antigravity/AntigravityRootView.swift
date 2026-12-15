@@ -6,6 +6,16 @@ import SwiptermKit
 import UIKit
 import UniformTypeIdentifiers
 
+private enum AGL10n {
+    static var isVietnamese: Bool {
+        Locale.preferredLanguages.first?.lowercased().hasPrefix("vi") == true
+    }
+
+    static func t(_ en: String, _ vi: String) -> String {
+        isVietnamese ? vi : en
+    }
+}
+
 struct AntigravityRootView: View {
     let services: AppServices
     let sessionManager: TerminalSessionManager
@@ -28,7 +38,7 @@ struct AntigravityRootView: View {
                 pendingAttachments: $pendingAttachments
             )
             .tabItem {
-                Label("Agent", systemImage: "sparkles")
+                Label(AGL10n.t("Agent", "Trợ lý"), systemImage: "sparkles")
             }
             .tag(0)
 
@@ -44,7 +54,7 @@ struct AntigravityRootView: View {
                 }
             )
             .tabItem {
-                Label("Files", systemImage: "folder")
+                Label(AGL10n.t("Files", "Tệp"), systemImage: "folder")
             }
             .tag(1)
 
@@ -308,7 +318,7 @@ private struct AGAgentView: View {
                             ProgressView()
                                 .scaleEffect(0.8)
                                 .tint(.white)
-                            Text(agent.activeToolName.map { "Running \($0)..." } ?? "Thinking...")
+                            Text(agent.activeToolName.map { AGL10n.t("Running \($0)...", "Đang chạy \($0)...") } ?? AGL10n.t("Thinking...", "Đang suy nghĩ..."))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -706,7 +716,7 @@ private struct AGProviderSettingsSheet: View {
                             Image(systemName: agent.isAgySignedIn ? "checkmark.seal.fill" : "exclamationmark.circle")
                                 .foregroundColor(agent.isAgySignedIn ? .green : .orange)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(agent.isAgySignedIn ? "Signed in to Antigravity CLI" : "Not signed in yet")
+                                Text(agent.isAgySignedIn ? AGL10n.t("Signed in to Antigravity CLI", "Đã đăng nhập Antigravity CLI") : AGL10n.t("Not signed in yet", "Chưa đăng nhập"))
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(.white)
                                 if !agent.agyAccountSummary.isEmpty {
@@ -732,7 +742,7 @@ private struct AGProviderSettingsSheet: View {
                         } label: {
                             HStack {
                                 Label(
-                                    agent.isAgySignedIn ? "Switch Google Account (Pro)" : "1-Tap Sign in with Google (Pro)",
+                                    agent.isAgySignedIn ? AGL10n.t("Switch Google Account (Pro)", "Đổi tài khoản Google (Pro)") : AGL10n.t("1-Tap Sign in with Google (Pro)", "Đăng nhập Google (Pro)"),
                                     systemImage: "person.badge.key.fill"
                                 )
                                 .foregroundColor(.white)
@@ -965,7 +975,7 @@ private struct AGProviderSettingsSheet: View {
                 }
 
                 Section {
-                    Button("Save & Activate \(provider.displayName)") {
+                    Button(AGL10n.t("Save & Activate \(provider.displayName)", "Lưu & Kích hoạt \(provider.displayName)")) {
                         agent.saveProviderSettings(
                             provider: provider,
                             key: apiKey,
@@ -1241,16 +1251,18 @@ private struct AGMessageRow: View {
                 Spacer(minLength: 44)
                 VStack(alignment: .trailing, spacing: 6) {
                     if let imgs = message.attachedImages, !imgs.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(Array(imgs.enumerated()), id: \.offset) { _, imgData in
-                                    if let uiImg = UIImage(data: imgData) {
-                                        Image(uiImage: uiImg)
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(width: 84, height: 84)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                                    }
+                        HStack(spacing: 6) {
+                            ForEach(Array(imgs.prefix(4).enumerated()), id: \.offset) { _, imgData in
+                                if let uiImg = UIImage(data: imgData) {
+                                    Image(uiImage: uiImg)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(
+                                            width: imgs.count == 1 ? 168 : 76,
+                                            height: imgs.count == 1 ? 168 : 76
+                                        )
+                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.12), lineWidth: 1))
                                 }
                             }
                         }
@@ -1580,11 +1592,11 @@ private struct AGSessionListSheet: View {
                     }
                 }
             }
-            .navigationTitle("Chats")
+            .navigationTitle(AGL10n.t("Chats", "Đoạn chat"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { isPresented = false }
+                    Button(AGL10n.t("Close", "Đóng")) { isPresented = false }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -1681,12 +1693,12 @@ private struct AGWorkspacePickerSheet: View {
                     }
                 }
             }
-            .searchable(text: $query, prompt: "Filter workspace files")
-            .navigationTitle("Attach Files")
+            .searchable(text: $query, prompt: AGL10n.t("Filter workspace files", "Tìm tệp trong Workspace"))
+            .navigationTitle(AGL10n.t("Attach Files", "Đính kèm tệp"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { isPresented = false }
+                    Button(AGL10n.t("Done", "Xong")) { isPresented = false }
                 }
             }
             .fileImporter(
@@ -2217,14 +2229,18 @@ private struct AGFilesView: View {
 private struct AGPromptTextField: View {
     @Binding var text: String
 
+    private var placeholder: String {
+        AGL10n.t("Ask anything, / for skills...", "Hỏi bất cứ điều gì, gõ / để chọn skill...")
+    }
+
     var body: some View {
         if #available(iOS 16.0, *) {
-            TextField("Ask anything, / for skills...", text: $text, axis: .vertical)
+            TextField(placeholder, text: $text, axis: .vertical)
                 .lineLimit(1...5)
                 .font(.system(size: 14.5))
                 .foregroundColor(.white)
         } else {
-            TextField("Ask anything, / for skills...", text: $text)
+            TextField(placeholder, text: $text)
                 .font(.system(size: 14.5))
                 .foregroundColor(.white)
         }
