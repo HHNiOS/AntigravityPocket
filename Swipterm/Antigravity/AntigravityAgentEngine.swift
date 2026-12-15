@@ -722,7 +722,7 @@ final class AntigravityAgentEngine: ObservableObject {
         THEOS_DIR="${THEOS:-$HOME/theos}"
         echo "__THEOS_STATUS_BEGIN__"
         if [ -x "$THEOS_DIR/toolchain/linux/iphone/bin/clang" ] && [ -x "$THEOS_DIR/toolchain/linux/iphone/bin/ldid" ] && [ -d "$THEOS_DIR/sdks" ]; then
-            SDKS=$(ls -1 "$THEOS_DIR/sdks" 2>/dev/null | grep '\.sdk$' | tr '\\n' ' ')
+            SDKS=$(ls -1 "$THEOS_DIR/sdks" 2>/dev/null | grep '\\.sdk$' | tr '\\n' ' ')
             echo "INSTALLED:1"
             echo "SDKS:$SDKS"
         else
