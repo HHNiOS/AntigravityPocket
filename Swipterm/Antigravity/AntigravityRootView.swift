@@ -523,7 +523,7 @@ private struct AGAgentView: View {
                             agent.selectModel(m, system: system)
                         } label: {
                             HStack {
-                                Text(m)
+                                Text(m == "agy-default" ? "Auto (Account Default)" : m)
                                 if agent.selectedModel == m { Image(systemName: "checkmark") }
                             }
                         }
@@ -874,7 +874,7 @@ private struct AGProviderSettingsSheet: View {
                 Section {
                     Picker("Model AI", selection: $selectedModelDraft) {
                         ForEach(providerModelChoices, id: \.self) { m in
-                            Text(m).tag(m)
+                            Text(m == "agy-default" ? "Auto (Account Default)" : m).tag(m)
                         }
                     }
                     .pickerStyle(.menu)

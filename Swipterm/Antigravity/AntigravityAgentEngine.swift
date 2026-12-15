@@ -41,19 +41,9 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
         case .antigravityCLI:
             return [
                 "agy-default",
-                "gemini-4-carbon-high",
-                "gemini-4-carbon-medium",
-                "gemini-4-carbon-low",
-                "gemini-4-neon-xhigh",
-                "gemini-4-neon-high",
-                "gemini-4-neon-medium",
-                "gemini-4-neon-low",
-                "gemini-4-hydrogen-xhigh",
-                "gemini-4-hydrogen-high",
                 "gemini-4-hydrogen-medium",
-                "gemini-4-hydrogen-low",
-                "Orchestrator (Carbon)",
-                "Orchestrator (Neon)",
+                "gemini-4-neon-high",
+                "gemini-4-carbon-high",
                 "claude-sonnet-5-5-thinking",
                 "claude-opus-5-5-thinking"
             ]
@@ -655,14 +645,18 @@ final class AntigravityAgentEngine: ObservableObject {
         let parsed = Self.parseAgyModelsOutput(body)
 
         var merged: [String] = ["agy-default"]
-        for m in parsed where !merged.contains(m) {
-            merged.append(m)
+        if !parsed.isEmpty {
+            for m in parsed where !merged.contains(m) {
+                merged.append(m)
+            }
+        } else {
+            for fallback in AGAIProvider.antigravityCLI.defaultModels where !merged.contains(fallback) {
+                merged.append(fallback)
+            }
         }
-        for fallback in AGAIProvider.antigravityCLI.defaultModels where !merged.contains(fallback) {
-            merged.append(fallback)
-        }
-        if !selectedModel.isEmpty, selectedProvider == .antigravityCLI, !merged.contains(selectedModel) {
-            merged.insert(selectedModel, at: 1)
+        let currentSaved = savedModel(for: .antigravityCLI)
+        if !currentSaved.isEmpty, !merged.contains(currentSaved) {
+            merged.insert(currentSaved, at: 1)
         }
         providerModels[.antigravityCLI] = merged
         if selectedProvider == .antigravityCLI {
@@ -676,10 +670,6 @@ final class AntigravityAgentEngine: ObservableObject {
             pattern: #"\b(?:gemini-[a-z0-9.\-]+|claude-[a-z0-9.\-]+|gemma-[a-z0-9.\-]+|gpt-[a-z0-9.\-]+)\b"#,
             options: [.caseInsensitive]
         )
-        let orchRegex = try? NSRegularExpression(
-            pattern: #"Orchestrator(?:\s*\([A-Za-z0-9 \-]+\))?"#,
-            options: []
-        )
 
         for rawLine in output.components(separatedBy: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -692,17 +682,7 @@ final class AntigravityAgentEngine: ObservableObject {
             if let slugRegex {
                 for match in slugRegex.matches(in: line, range: nsRange) {
                     if let r = Range(match.range, in: line) {
-                        let token = String(line[r])
-                        if !results.contains(token) {
-                            results.append(token)
-                        }
-                    }
-                }
-            }
-            if let orchRegex {
-                for match in orchRegex.matches(in: line, range: nsRange) {
-                    if let r = Range(match.range, in: line) {
-                        let token = String(line[r]).trimmingCharacters(in: .whitespaces)
+                        let token = String(line[r]).lowercased()
                         if !results.contains(token) {
                             results.append(token)
                         }
@@ -1141,14 +1121,15 @@ final class AntigravityAgentEngine: ObservableObject {
 
             if selectedProvider == .antigravityCLI {
                 do {
-                    activeToolName = "agy"
-                    let reply = try await sendViaAntigravityCLI(
+                    let activeLabel = selectedModel == "agy-default" ? "default" : selectedModel
+                    activeToolName = "agy · \(activeLabel)"
+                    let (reply, usedModel) = try await sendViaAntigravityCLI(
                         prompt: enrichedPrompt,
                         attachedImages: attachedImages,
                         priorMessages: priorMessages,
                         system: system
                     )
-                    messages.append(AGChatMessage(role: "assistant", text: reply, tools: ["agy"]))
+                    messages.append(AGChatMessage(role: "assistant", text: reply, tools: ["agy · \(usedModel)"]))
                     completedSuccessfully = true
                     return
                 } catch is CancellationError {
@@ -1591,7 +1572,7 @@ final class AntigravityAgentEngine: ObservableObject {
         attachedImages: [Data],
         priorMessages: [AGChatMessage],
         system: LinuxSystem
-    ) async throws -> String {
+    ) async throws -> (text: String, usedModel: String) {
         var imagePaths: [String] = []
         if !attachedImages.isEmpty, let fs = system.guestFileSystem {
             try? await fs.createDirectory("/var/tmp", permissions: 0o777, withIntermediateDirectories: true)
@@ -1642,7 +1623,9 @@ final class AntigravityAgentEngine: ObservableObject {
         printf '%s' '\(b64)' | base64 -d > "$PROMPT_FILE"
         echo "__AGY_BEGIN__"
         AGY_CLI_DISABLE_AUTO_UPDATE=true TERM=dumb NO_COLOR=1 agy -p "$(cat "$PROMPT_FILE")" \(modelFlag) --dangerously-skip-permissions --output-format text < /dev/null
+        AGY_CODE=$?
         echo ""
+        echo "__AGY_EXIT__:$AGY_CODE"
         echo "__AGY_END__"
         rm -f "$PROMPT_FILE" \(cleanupPaths)
         """
@@ -1654,13 +1637,23 @@ final class AntigravityAgentEngine: ObservableObject {
         if let endRange = cleaned.range(of: "__AGY_END__") {
             cleaned = String(cleaned[..<endRange.lowerBound])
         }
+        var exitCode = 0
+        if let exitRange = cleaned.range(of: "__AGY_EXIT__:([0-9]+)", options: .regularExpression) {
+            let tag = String(cleaned[exitRange])
+            exitCode = Int(tag.replacingOccurrences(of: "__AGY_EXIT__:", with: "")) ?? 0
+            cleaned.removeSubrange(exitRange)
+        }
         cleaned = cleaned
             .replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if exitCode != 0 && !cleaned.isEmpty {
+            throw NSError(domain: "AntigravityCLI", code: exitCode, userInfo: [NSLocalizedDescriptionKey: "agy (\(trimmedModel.isEmpty ? "default" : trimmedModel)) exited \(exitCode): \(cleaned)"])
+        }
         if cleaned.isEmpty {
             throw NSError(domain: "AntigravityCLI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Empty output from agy. Open Key -> Antigravity CLI -> Sign in with Google (Pro), or pick another Model AI."])
         }
-        return cleaned
+        let usedLabel = (trimmedModel.isEmpty || trimmedModel == "agy-default") ? "default" : trimmedModel
+        return (cleaned, usedLabel)
     }
 
     private nonisolated static func stripANSI(_ text: String) -> String {
