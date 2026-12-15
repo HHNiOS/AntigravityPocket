@@ -104,12 +104,18 @@ final class AntigravityAgentEngine: ObservableObject {
                 guard let methods = item["supportedGenerationMethods"] as? [String],
                       methods.contains("generateContent"),
                       let rawName = item["name"] as? String else { return nil }
-                return rawName.replacingOccurrences(of: "models/", with: "")
+                let name = rawName.replacingOccurrences(of: "models/", with: "")
+                let lower = name.lowercased()
+                if lower.contains("tts") || lower.contains("image") || lower.contains("embedding") || lower.contains("aqa") {
+                    return nil
+                }
+                return name
             }
             if !fetched.isEmpty {
                 availableModels = fetched
-                if !fetched.contains(selectedModel), let first = fetched.first {
-                    selectedModel = first
+                if !fetched.contains(selectedModel) {
+                    let preferred = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+                    selectedModel = preferred.first(where: { fetched.contains($0) }) ?? fetched.first!
                 }
             }
         } catch {
@@ -518,22 +524,40 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     private func callGeminiWithRetry(workspace: AntigravityWorkspace) async throws -> [String: Any] {
-        var lastError: Error?
-        for attempt in 0..<2 {
-            do {
-                return try await callGemini(workspace: workspace)
-            } catch let err as NSError where err.code == 429 && attempt == 0 {
-                lastError = err
-                try await Task.sleep(nanoseconds: 2_500_000_000)
-            } catch {
-                throw error
+        do {
+            return try await callGemini(workspace: workspace, model: selectedModel)
+        } catch let err as NSError where err.code == 429 || err.code == 404 {
+            if err.code == 429 {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if let retryOk = try? await callGemini(workspace: workspace, model: selectedModel) {
+                    return retryOk
+                }
             }
+
+            let preferredFallbacks = [
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash",
+                "gemini-2.0-flash-lite",
+                "gemini-2.5-pro"
+            ]
+            var candidates: [String] = preferredFallbacks.filter { $0 != selectedModel && availableModels.contains($0) }
+            for m in availableModels where m != selectedModel && !candidates.contains(m) && m.lowercased().contains("flash") {
+                candidates.append(m)
+            }
+            for fallback in candidates.prefix(4) {
+                if Task.isCancelled { throw CancellationError() }
+                if let ok = try? await callGemini(workspace: workspace, model: fallback) {
+                    selectedModel = fallback
+                    return ok
+                }
+            }
+            throw err
         }
-        throw lastError ?? NSError(domain: "GeminiAPI", code: 429, userInfo: [NSLocalizedDescriptionKey: "HTTP 429: Rate limit exceeded"])
     }
 
-    private func callGemini(workspace: AntigravityWorkspace) async throws -> [String: Any] {
-        let urlString = "https://generativelanguage.googleapis.com/v1beta/models/\(selectedModel):generateContent?key=\(apiKey)"
+    private func callGemini(workspace: AntigravityWorkspace, model: String) async throws -> [String: Any] {
+        let urlString = "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)"
         guard let url = URL(string: urlString) else {
             throw NSError(domain: "AntigravityAgent", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid Gemini URL"])
         }
