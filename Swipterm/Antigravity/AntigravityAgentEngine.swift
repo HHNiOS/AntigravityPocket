@@ -4,6 +4,7 @@ import SwiptermKit
 
 enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
     case gemini
+    case antigravityCLI = "antigravity_cli"
     case opencode
     case openai
     case deepseek
@@ -14,6 +15,7 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
     var displayName: String {
         switch self {
         case .gemini: return "Gemini"
+        case .antigravityCLI: return "Antigravity CLI"
         case .opencode: return "OpenCode"
         case .openai: return "OpenAI"
         case .deepseek: return "DeepSeek"
@@ -24,6 +26,7 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
     var defaultBaseURL: String {
         switch self {
         case .gemini: return "https://generativelanguage.googleapis.com/v1beta"
+        case .antigravityCLI: return ""
         case .opencode: return "http://127.0.0.1:4096"
         case .openai: return "https://api.openai.com/v1"
         case .deepseek: return "https://api.deepseek.com/v1"
@@ -35,6 +38,8 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
         switch self {
         case .gemini:
             return ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-4-hydrogen-medium"]
+        case .antigravityCLI:
+            return ["agy-default", "gemini-4-hydrogen-medium", "gemini-2.5-pro", "gemini-2.5-flash"]
         case .opencode:
             return ["opencode/big-pickle", "google/gemini-2.5-pro", "google/gemini-2.5-flash", "anthropic/claude-sonnet-4-5", "openai/gpt-4o"]
         case .openai:
@@ -47,7 +52,7 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
     }
 
     var requiresAPIKey: Bool {
-        self != .opencode
+        self != .opencode && self != .antigravityCLI
     }
 
     var keychainAccount: String {
@@ -234,11 +239,25 @@ final class AntigravityAgentEngine: ObservableObject {
         switch selectedProvider {
         case .gemini:
             await fetchGeminiModels()
+        case .antigravityCLI:
+            break
         case .opencode:
             await fetchOpenCodeModels()
         case .openai, .deepseek, .custom:
             await fetchOpenAIModels()
         }
+    }
+
+    func installAntigravityCLI(system: LinuxSystem) async -> String {
+        let cmd = """
+        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
+        if ! command -v agy >/dev/null 2>&1; then
+            curl -fsSL https://antigravity.google/cli/install.sh | bash
+        fi
+        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
+        which agy && agy --version
+        """
+        return await runInUbuntu(cmd, system: system)
     }
 
     func setupAndStartOpenCode(system: LinuxSystem) async -> String {
@@ -547,7 +566,24 @@ final class AntigravityAgentEngine: ObservableObject {
                 persistCurrentSession()
             }
 
-            if selectedProvider == .opencode {
+            if selectedProvider == .antigravityCLI {
+                do {
+                    activeToolName = "agy"
+                    let reply = try await sendViaAntigravityCLI(
+                        prompt: enrichedPrompt,
+                        priorMessages: priorMessages,
+                        system: system
+                    )
+                    messages.append(AGChatMessage(role: "assistant", text: reply, tools: ["agy"]))
+                    completedSuccessfully = true
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    errorMessage = error.localizedDescription
+                    return
+                }
+            } else if selectedProvider == .opencode {
                 do {
                     system.network.setForwarding(LinuxPort(.tcp, 4096), enabled: true)
                     let reply = try await sendViaOpenCode(prompt: enrichedPrompt, system: system)
@@ -926,6 +962,50 @@ final class AntigravityAgentEngine: ObservableObject {
             throw NSError(domain: "GeminiAPI", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid JSON response"])
         }
         return json
+    }
+
+    // MARK: - Antigravity CLI (agy) Transport
+
+    private func sendViaAntigravityCLI(
+        prompt: String,
+        priorMessages: [AGChatMessage],
+        system: LinuxSystem
+    ) async throws -> String {
+        var fullPrompt = ""
+        if !priorMessages.isEmpty {
+            let recent = priorMessages.suffix(8).map { msg in
+                let label = msg.role == "assistant" ? "Assistant" : "User"
+                return "\(label): \(msg.text)"
+            }.joined(separator: "\n\n")
+            fullPrompt += "Previous conversation:\n\(recent)\n\n"
+        }
+        fullPrompt += "User:\n\(prompt)"
+
+        let b64 = Data(fullPrompt.utf8).base64EncodedString()
+        let cmd = """
+        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
+        if ! command -v agy >/dev/null 2>&1; then
+            curl -fsSL https://antigravity.google/cli/install.sh | bash
+        fi
+        export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
+        printf '%s' '\(b64)' | base64 -d > /tmp/agy_prompt.txt
+        TERM=dumb agy -p "$(cat /tmp/agy_prompt.txt)" --output-format text
+        rm -f /tmp/agy_prompt.txt
+        """
+        let raw = await runInUbuntu(cmd, system: system)
+        let cleaned = Self.stripANSI(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty {
+            throw NSError(domain: "AntigravityCLI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Empty output from agy. Make sure you signed in via Key -> Antigravity CLI -> Sign in with Google (Pro)."])
+        }
+        return cleaned
+    }
+
+    private static func stripANSI(_ text: String) -> String {
+        text.replacingOccurrences(
+            of: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]",
+            with: "",
+            options: .regularExpression
+        )
     }
 
     // MARK: - OpenCode Server Transport

@@ -179,6 +179,16 @@ private struct AGAgentView: View {
                     agent: agent,
                     system: system,
                     isPresented: $showKeySheet,
+                    onOpenAgyLogin: {
+                        showKeySheet = false
+                        agent.saveProviderSettings(provider: .antigravityCLI, key: "", baseURL: "")
+                        let shortcut = TerminalShortcut(
+                            name: "Antigravity CLI",
+                            command: "export PATH=\"$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH\"; command -v agy >/dev/null 2>&1 || curl -fsSL https://antigravity.google/cli/install.sh | bash; exec agy"
+                        )
+                        sessionManager.addSession(shortcut: shortcut)
+                        selectedTab = 2
+                    },
                     onOpenOAuthTerminal: {
                         showKeySheet = false
                         agent.saveProviderSettings(provider: .opencode, key: "", baseURL: AGAIProvider.opencode.defaultBaseURL)
@@ -501,13 +511,14 @@ private struct AGProviderSettingsSheet: View {
     @ObservedObject var agent: AntigravityAgentEngine
     let system: LinuxSystem
     @Binding var isPresented: Bool
+    let onOpenAgyLogin: () -> Void
     let onOpenOAuthTerminal: () -> Void
 
     @State private var provider: AGAIProvider = .gemini
     @State private var apiKey = ""
     @State private var baseURL = ""
     @State private var customModel = ""
-    @State private var opencodeStatus = ""
+    @State private var cliStatus = ""
     @State private var isSettingUp = false
 
     var body: some View {
@@ -524,10 +535,49 @@ private struct AGProviderSettingsSheet: View {
                         apiKey = agent.apiKey(for: newProvider)
                         baseURL = agent.baseURL(for: newProvider)
                         customModel = ""
+                        cliStatus = ""
                     }
                 }
 
-                if provider == .opencode {
+                if provider == .antigravityCLI {
+                    Section {
+                        Button {
+                            onOpenAgyLogin()
+                        } label: {
+                            Label("Sign in with Google (Pro)", systemImage: "person.badge.key.fill")
+                                .foregroundColor(.white)
+                        }
+
+                        Button {
+                            guard !isSettingUp else { return }
+                            isSettingUp = true
+                            cliStatus = "Installing / checking agy CLI in Ubuntu..."
+                            Task {
+                                let out = await agent.installAntigravityCLI(system: system)
+                                cliStatus = out
+                                isSettingUp = false
+                            }
+                        } label: {
+                            HStack {
+                                Label("1-Tap: Install / Check agy CLI", systemImage: "arrow.down.circle.fill")
+                                Spacer()
+                                if isSettingUp { ProgressView() }
+                            }
+                        }
+                    } header: {
+                        Text("Antigravity CLI (Google Pro)")
+                    } footer: {
+                        Text("Installs official Antigravity CLI (agy) inside Ubuntu ARM64 and opens login in Terminal using your Google AI Pro account.")
+                    }
+
+                    if !cliStatus.isEmpty {
+                        Section("Status") {
+                            Text(cliStatus)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } else if provider == .opencode {
                     Section {
                         Button {
                             onOpenOAuthTerminal()
@@ -539,10 +589,10 @@ private struct AGProviderSettingsSheet: View {
                         Button {
                             guard !isSettingUp else { return }
                             isSettingUp = true
-                            opencodeStatus = "Installing & starting OpenCode server in Ubuntu..."
+                            cliStatus = "Installing & starting OpenCode server in Ubuntu..."
                             Task {
                                 let out = await agent.setupAndStartOpenCode(system: system)
-                                opencodeStatus = out
+                                cliStatus = out
                                 isSettingUp = false
                             }
                         } label: {
@@ -558,9 +608,9 @@ private struct AGProviderSettingsSheet: View {
                         Text("Uses OpenCode running inside Ubuntu ARM64 so you can log in with your Google Pro, ChatGPT Plus, or Claude Pro account without API key fees.")
                     }
 
-                    if !opencodeStatus.isEmpty {
+                    if !cliStatus.isEmpty {
                         Section("Status") {
-                            Text(opencodeStatus)
+                            Text(cliStatus)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundColor(.secondary)
                         }
@@ -573,7 +623,7 @@ private struct AGProviderSettingsSheet: View {
                     }
                 }
 
-                if provider != .gemini {
+                if provider != .gemini && provider != .antigravityCLI {
                     Section {
                         TextField("https://api.example.com/v1", text: $baseURL)
                             .textInputAutocapitalization(.never)
