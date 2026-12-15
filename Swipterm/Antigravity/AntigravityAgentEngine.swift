@@ -831,25 +831,13 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     private func runInUbuntu(_ command: String, system: LinuxSystem) async -> String {
-        guard let runtime = await system.runningRuntime() else {
+        guard system.state == .running else {
             return "[Ubuntu VM is not running yet. Switch to the Terminal tab to wait for boot.]"
         }
         do {
-            let terminal = try runtime.makeTerminal(size: LinuxTerminal.Size(columns: 100, rows: 30))
-            let cfg = LinuxProcess.Configuration(
-                executablePath: "/bin/bash",
-                arguments: ["-lc", command],
-                environment: [
-                    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    "TERM": "xterm-256color",
-                    "HOME": "/root"
-                ],
-                workingDirectory: "/root",
-                standardInput: .null,
-                standardOutput: .terminal(terminal),
-                standardError: .terminal(terminal)
-            )
-            let process = try await runtime.spawn(cfg)
+            let handle = try await system.openSession(columns: 120, rows: 30, command: command)
+            let terminal = handle.terminal
+            let process = handle.process
             let reader = Task.detached {
                 var collected = Data()
                 while let data = await terminal.read() {
@@ -989,11 +977,21 @@ final class AntigravityAgentEngine: ObservableObject {
         fi
         export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/usr/local/bin:$PATH"
         printf '%s' '\(b64)' | base64 -d > /tmp/agy_prompt.txt
-        TERM=dumb agy -p "$(cat /tmp/agy_prompt.txt)" --output-format text
+        echo "__AGY_BEGIN__"
+        TERM=dumb agy -p "$(cat /tmp/agy_prompt.txt)" --output-format text < /dev/null
+        echo ""
+        echo "__AGY_END__"
         rm -f /tmp/agy_prompt.txt
         """
         let raw = await runInUbuntu(cmd, system: system)
-        let cleaned = Self.stripANSI(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = Self.stripANSI(raw)
+        if let beginRange = cleaned.range(of: "__AGY_BEGIN__") {
+            cleaned = String(cleaned[beginRange.upperBound...])
+        }
+        if let endRange = cleaned.range(of: "__AGY_END__") {
+            cleaned = String(cleaned[..<endRange.lowerBound])
+        }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty {
             throw NSError(domain: "AntigravityCLI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Empty output from agy. Make sure you signed in via Key -> Antigravity CLI -> Sign in with Google (Pro)."])
         }
