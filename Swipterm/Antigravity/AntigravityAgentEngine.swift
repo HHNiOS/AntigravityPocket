@@ -13,13 +13,14 @@ final class AntigravityAgentEngine: ObservableObject {
     @Published var messages: [AGChatMessage] = []
     @Published var isThinking = false
     @Published var errorMessage: String?
-    @Published var selectedModel: String = "gemini-2.5-flash"
+    @Published var selectedModel: String = "gemini-4-hydrogen-medium"
     @Published var apiKey: String = AGKeychain.load(account: "gemini_api_key")
-
-    let availableModels = [
-        "gemini-2.5-flash",
+    @Published var availableModels: [String] = [
+        "gemini-4-hydrogen-medium",
+        "gemini-4-neon-medium",
+        "gemini-4-carbon-medium",
         "gemini-2.5-pro",
-        "gemini-2.0-flash"
+        "gemini-2.5-flash"
     ]
 
     private var historyContents: [[String: Any]] = []
@@ -28,6 +29,35 @@ final class AntigravityAgentEngine: ObservableObject {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         apiKey = trimmed
         AGKeychain.save(trimmed, account: "gemini_api_key")
+        Task { await fetchAvailableModels() }
+    }
+
+    func fetchAvailableModels() async {
+        guard !apiKey.isEmpty,
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(apiKey)") else {
+            return
+        }
+        do {
+            let (data, resp) = try await URLSession.shared.data(from: url)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let models = json["models"] as? [[String: Any]] else { return }
+
+            let fetched: [String] = models.compactMap { item in
+                guard let methods = item["supportedGenerationMethods"] as? [String],
+                      methods.contains("generateContent"),
+                      let rawName = item["name"] as? String else { return nil }
+                return rawName.replacingOccurrences(of: "models/", with: "")
+            }
+            if !fetched.isEmpty {
+                availableModels = fetched
+                if !fetched.contains(selectedModel), let first = fetched.first {
+                    selectedModel = first
+                }
+            }
+        } catch {
+            // Keep existing defaults if offline
+        }
     }
 
     func resetChat() {

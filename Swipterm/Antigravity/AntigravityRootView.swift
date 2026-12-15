@@ -150,6 +150,11 @@ private struct AGAgentView: View {
             }
             .navigationTitle("Antigravity")
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                if !agent.apiKey.isEmpty {
+                    await agent.fetchAvailableModels()
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     HStack(spacing: 12) {
