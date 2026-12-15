@@ -511,14 +511,18 @@ private struct AGProviderSettingsSheet: View {
                 }
 
                 if provider != .gemini {
-                    Section("Endpoint & Model") {
-                        TextField("Base URL", text: $baseURL)
+                    Section {
+                        TextField("https://api.example.com/v1", text: $baseURL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
-                        TextField("Optional custom model ID (e.g. deepseek-chat)", text: $customModel)
+                        TextField("Model ID (e.g. gpt-4o-mini)", text: $customModel)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                    } header: {
+                        Text("Endpoint & Model")
+                    } footer: {
+                        Text("Supports OpenAI-compatible /v1 or full /chat/completions URLs. Leave Model empty to use the provider default or auto-fetched /models.")
                     }
                 }
 

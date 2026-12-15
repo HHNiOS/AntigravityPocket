@@ -37,7 +37,7 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
         case .deepseek:
             return ["deepseek-chat", "deepseek-reasoner"]
         case .custom:
-            return ["openai/gpt-4o-mini"]
+            return ["gpt-4o-mini", "gpt-4o", "deepseek-chat", "claude-sonnet-4-20250514"]
         }
     }
 
@@ -264,7 +264,7 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     private func fetchOpenAIModels() async {
-        let base = customBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let base = Self.normalizedBaseURL(customBaseURL)
         guard let url = URL(string: "\(base)/models") else { return }
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -858,17 +858,37 @@ final class AntigravityAgentEngine: ObservableObject {
 
     // MARK: - OpenAI / DeepSeek / Custom Transport
 
+    private static func normalizedBaseURL(_ raw: String) -> String {
+        var base = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if base.hasSuffix("/chat/completions") {
+            base = String(base.dropLast("/chat/completions".count))
+        }
+        return base
+    }
+
     private func callOpenAICompatible(messages: [[String: Any]]) async throws -> [String: Any] {
-        let base = customBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let base = Self.normalizedBaseURL(customBaseURL)
         guard let url = URL(string: "\(base)/chat/completions") else {
             throw NSError(domain: "AntigravityAgent", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid Base URL: \(base)"])
         }
 
-        let body: [String: Any] = [
+        do {
+            return try await postOpenAI(url: url, messages: messages, includeTools: true)
+        } catch let err as NSError where err.code == 400 || err.code == 422 {
+            // Some third-party OpenAI-compatible gateways/models reject the `tools` parameter
+            return try await postOpenAI(url: url, messages: messages, includeTools: false)
+        }
+    }
+
+    private func postOpenAI(url: URL, messages: [[String: Any]], includeTools: Bool) async throws -> [String: Any] {
+        var body: [String: Any] = [
             "model": selectedModel,
-            "messages": messages,
-            "tools": openAIToolDeclarations
+            "messages": messages
         ]
+        if includeTools {
+            body["tools"] = openAIToolDeclarations
+        }
 
         var req = URLRequest(url: url, timeoutInterval: 90)
         req.httpMethod = "POST"
