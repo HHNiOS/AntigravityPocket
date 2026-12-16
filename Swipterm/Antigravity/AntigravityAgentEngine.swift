@@ -1742,6 +1742,7 @@ final class AntigravityAgentEngine: ObservableObject {
         fetch_stream_tgz "https://codeload.github.com/theos/logos/tar.gz/refs/heads/master" "$THEOS_DIR/vendor/logos"
         fetch_stream_tgz "https://codeload.github.com/theos/nic/tar.gz/refs/heads/master" "$THEOS_DIR/vendor/nic"
         fetch_stream_tgz "https://codeload.github.com/theos/templates/tar.gz/refs/heads/master" "$THEOS_DIR/vendor/templates"
+        touch "$THEOS_DIR/vendor/include/.git" "$THEOS_DIR/vendor/lib/.git" "$THEOS_DIR/vendor/logos/.git" "$THEOS_DIR/vendor/dm.pl/.git"
 
         echo "==> [4/6] Building PocketTheos Darwin ARM64 Mach-O cross-driver & ldid..."
         REAL_CLANG=$(command -v clang)
@@ -1824,6 +1825,43 @@ final class AntigravityAgentEngine: ObservableObject {
         TBIN="$THEOS_DIR/toolchain/linux/iphone/bin"
         mkdir -p "$TBIN"
 
+        cat > "$TBIN/ld" <<LDEOF
+        #!/usr/bin/env bash
+        args=()
+        has_pv=0
+        has_arch=0
+        min_ver="14.0"
+        arr=("\$@")
+        for ((i=0; i<\${#arr[@]}; i++)); do
+            a="\${arr[\$i]}"
+            case "\$a" in
+                -platform_version)
+                    has_pv=1
+                    args+=("\$a")
+                    ;;
+                -arch)
+                    has_arch=1
+                    args+=("\$a")
+                    ;;
+                -iphoneos_version_min|-ios_version_min)
+                    i=\$((i+1))
+                    min_ver="\${arr[\$i]:-14.0}"
+                    ;;
+                -multiply_defined)
+                    i=\$((i+1))
+                    ;;
+                *)
+                    args+=("\$a")
+                    ;;
+            esac
+        done
+        extra=()
+        [ "\$has_arch" -eq 0 ] && extra+=("-arch" "arm64")
+        [ "\$has_pv" -eq 0 ] && extra+=("-platform_version" "ios" "\$min_ver" "${SDK_VER}")
+        exec "$REAL_LLD" "\${extra[@]}" "\${args[@]}"
+        LDEOF
+        chmod 0755 "$TBIN/ld"
+
         write_cc_wrapper() {
             out_bin="$1"
             real_cc="$2"
@@ -1836,6 +1874,13 @@ final class AntigravityAgentEngine: ObservableObject {
         mkdir -p "\$TMPDIR" 2>/dev/null || true
         THEOS_ROOT="\$(CDPATH= cd -- "\$(dirname -- "\$0")/../../../.." && pwd)"
         RES_DIR="\$THEOS_ROOT/toolchain/clang-resource"
+        LD_WRAP="\$THEOS_ROOT/toolchain/linux/iphone/bin/ld"
+        HAS_TARGET=0
+        for a in "\$@"; do
+            case "\$a" in
+                -target|--target=*) HAS_TARGET=1 ;;
+            esac
+        done
         set -- "\$@" __END_ARGS__
         while [ "\$1" != "__END_ARGS__" ]; do
             arg="\$1"
@@ -1857,14 +1902,16 @@ final class AntigravityAgentEngine: ObservableObject {
             set -- "\$@" "\$arg"
         done
         shift
-        exec "$real_cc" --ld-path="$REAL_LLD" -resource-dir "\$RES_DIR" -Wno-unused-command-line-argument "\$@"
+        if [ "\$HAS_TARGET" -eq 0 ]; then
+            exec "$real_cc" --target=arm64-apple-ios14.0 --ld-path="\$LD_WRAP" -resource-dir "\$RES_DIR" -Wno-unused-command-line-argument "\$@"
+        fi
+        exec "$real_cc" --ld-path="\$LD_WRAP" -resource-dir "\$RES_DIR" -Wno-unused-command-line-argument "\$@"
         WEOF
             chmod 0755 "$out_bin"
         }
 
         write_cc_wrapper "$TBIN/clang" "$REAL_CLANG"
         write_cc_wrapper "$TBIN/clang++" "$REAL_CLANGXX"
-        ln -sfn "$REAL_LLD" "$TBIN/ld"
         [ -n "$REAL_AR" ] && ln -sfn "$REAL_AR" "$TBIN/ar"
         [ -n "$REAL_RANLIB" ] && ln -sfn "$REAL_RANLIB" "$TBIN/ranlib"
         [ -n "$REAL_LIPO" ] && ln -sfn "$REAL_LIPO" "$TBIN/lipo"
