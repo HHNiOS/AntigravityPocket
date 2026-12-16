@@ -28,7 +28,11 @@ struct SetupDraft {
     var kernel = ContainerKernel.swipterm
     var username = ""
     var password = ""
-    var software = ContainerSoftware(shell: .bash)
+    var software = ContainerSoftware(
+        shell: .bash,
+        developerTools: [.buildEssentials, .git, .theos],
+        agents: [.antigravity]
+    )
     var ssh = SetupSSH()
 
     var distribution: LinuxDistribution? {

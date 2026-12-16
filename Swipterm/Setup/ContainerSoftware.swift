@@ -62,6 +62,7 @@ nonisolated enum DeveloperTool: String, Codable, CaseIterable, Sendable {
     case go
     case python
     case rust
+    case theos
 
     var displayName: String {
         switch self {
@@ -76,6 +77,7 @@ nonisolated enum DeveloperTool: String, Codable, CaseIterable, Sendable {
         case .go: String(localized: "Go")
         case .python: String(localized: "Python")
         case .rust: String(localized: "Rust")
+        case .theos: "Theos (iOS Tweaks)"
         }
     }
 }
@@ -116,6 +118,9 @@ nonisolated struct ContainerSoftware: Codable, Equatable, Sendable {
                 developerTools.insert(.node)
             case .rust:
                 developerTools.insert(.buildEssentials)
+            case .theos:
+                developerTools.insert(.buildEssentials)
+                developerTools.insert(.git)
             default:
                 break
             }
@@ -126,6 +131,7 @@ nonisolated struct ContainerSoftware: Codable, Equatable, Sendable {
                 developerTools.remove(.npm)
             case .buildEssentials:
                 developerTools.remove(.rust)
+                developerTools.remove(.theos)
             default:
                 break
             }

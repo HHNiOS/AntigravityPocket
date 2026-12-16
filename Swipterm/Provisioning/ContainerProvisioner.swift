@@ -108,6 +108,7 @@ nonisolated enum ContainerProvisioner {
             "claude_code": String(localized: "Installing \("Claude Code")"),
             "codex": String(localized: "Installing \("Codex")"),
             "antigravity": String(localized: "Installing \("Antigravity")"),
+            "theos": String(localized: "Installing \("Theos")"),
             "cleanup": String(localized: "Cleaning Up"),
         ]
     }
@@ -305,6 +306,7 @@ nonisolated enum ContainerProvisioner {
             case .go: ["go"]
             case .python: ["(python3.withPackages (ps: [ ps.pip ]))"]
             case .rust: ["rustc", "cargo"]
+            case .theos: ["git", "gnumake", "perl", "curl"]
             }
         }
         if !packages.isEmpty {
@@ -943,6 +945,14 @@ nonisolated enum ContainerProvisioner {
             openWrt) add git git-http ;;
             slackware) add git curl brotli nghttp2 nghttp3 ngtcp2 cyrus-sasl ;;
             *) add git ;;
+            esac
+        fi
+        if want_tool theos; then
+            case "$SWIPTERM_DISTRIBUTION" in
+            debian | devuan | kali | parrot | ubuntu)
+                add build-essential fakeroot rsync curl perl git libxml2 xz-utils zip ca-certificates libtinfo6
+                ;;
+            *) ;;
             esac
         fi
         if want_tool docker; then
@@ -1892,6 +1902,44 @@ nonisolated enum ContainerProvisioner {
         as_user '"$HOME/.local/bin/agy" install'
     }
 
+    install_theos() {
+        if ! want_tool theos; then
+            return 0
+        fi
+        step theos
+        theos_arch=$(uname -m)
+        if [ "$theos_arch" = arm64 ]; then
+            theos_arch=aarch64
+        fi
+        as_user '
+            set -e
+            export THEOS="$HOME/theos"
+            if [ ! -d "$THEOS/makefiles" ]; then
+                rm -rf "$THEOS"
+                git clone --depth 1 https://github.com/theos/theos.git "$THEOS"
+            fi
+            git -C "$THEOS" submodule update --init --depth 1 --jobs 1
+            mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+            if [ ! -d "$THEOS/toolchain/linux/iphone" ] || [ -z "$(ls -A "$THEOS/toolchain/linux/iphone" 2>/dev/null)" ]; then
+                if [ "'"$theos_arch"'" = aarch64 ] || [ "'"$theos_arch"'" = x86_64 ]; then
+                    if command -v curl >/dev/null 2>&1; then
+                        curl -fSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-'"$theos_arch"'.tar.xz" -o "$THEOS/toolchain.tar.xz"
+                    else
+                        swipterm-fetch "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-'"$theos_arch"'.tar.xz" > "$THEOS/toolchain.tar.xz"
+                    fi
+                    tar -xJf "$THEOS/toolchain.tar.xz" -C "$THEOS/toolchain/"
+                    rm -f "$THEOS/toolchain.tar.xz"
+                fi
+            fi
+            if ! ls "$THEOS/sdks"/*.sdk >/dev/null 2>&1; then
+                "$THEOS/bin/install-sdk" latest
+            fi
+            mkdir -p "$HOME/projects"
+        '
+        printf 'export THEOS="${THEOS:-$HOME/theos}"\n' > /etc/profile.d/theos.sh
+        chmod 0644 /etc/profile.d/theos.sh
+    }
+
     install_codex() {
         if ! want_agent codex; then
             return 0
@@ -2071,6 +2119,7 @@ nonisolated enum ContainerProvisioner {
     stage install_claude_code
     stage install_codex
     stage install_antigravity
+    stage install_theos
     stage clean_caches
     rm -f "$progress"
     """#
