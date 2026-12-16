@@ -224,14 +224,10 @@ private struct AGAgentView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 14) {
                         Button { showSessionsSheet = true } label: {
                             Image(systemName: "bubble.left.and.bubble.right")
                                 .foregroundColor(Color(white: 0.85))
-                        }
-                        Button { showSettings = true } label: {
-                            Image(systemName: "gearshape")
-                                .foregroundColor(Color(white: 0.8))
                         }
                         Button {
                             keyDraft = agent.apiKey
@@ -250,21 +246,37 @@ private struct AGAgentView: View {
                             Image(systemName: configured ? "key.fill" : "key")
                                 .foregroundColor(configured ? .green : .orange)
                         }
-                        Button {
-                            showTheosSheet = true
-                        } label: {
-                            Image(systemName: agent.isTheosInstalled ? "hammer.fill" : "hammer")
-                                .foregroundColor(agent.isTheosInstalled ? .cyan : Color(white: 0.8))
-                        }
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        isPromptFocused = false
-                        agent.newChat()
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                            .foregroundColor(Color(white: 0.85))
+                    HStack(spacing: 14) {
+                        Button {
+                            isPromptFocused = false
+                            agent.newChat()
+                        } label: {
+                            Image(systemName: "square.and.pencil")
+                                .foregroundColor(Color(white: 0.85))
+                        }
+                        Menu {
+                            Button {
+                                showTheosSheet = true
+                            } label: {
+                                Label(
+                                    agent.isTheosInstalled
+                                        ? AGL10n.t("PocketTheos (Ready)", "PocketTheos (Sẵn sàng)")
+                                        : AGL10n.t("PocketTheos Toolchain", "Cài đặt PocketTheos"),
+                                    systemImage: agent.isTheosInstalled ? "hammer.fill" : "hammer"
+                                )
+                            }
+                            Button {
+                                showSettings = true
+                            } label: {
+                                Label(AGL10n.t("App & Terminal Settings", "Cài đặt Ứng dụng"), systemImage: "gearshape")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .foregroundColor(Color(white: 0.85))
+                        }
                     }
                 }
             }
@@ -1116,14 +1128,14 @@ private struct AGPocketTheosSheet: View {
     @Binding var selectedTab: Int
     @Binding var isPresented: Bool
 
-    @State private var sdkVersion = "16.5"
+    @State private var sdkVersion = "14.5"
     @State private var projectKind = "tweak"
     @State private var projectScheme = "rootless"
     @State private var projectName = "MyPocketTweak"
     @State private var bundleFilter = "com.apple.springboard"
     @State private var isCreatingProject = false
 
-    private let sdkChoices = ["16.5", "15.6", "14.5"]
+    private let sdkChoices = ["14.5", "15.6", "16.5"]
 
     var body: some View {
         NavigationStackCompat {

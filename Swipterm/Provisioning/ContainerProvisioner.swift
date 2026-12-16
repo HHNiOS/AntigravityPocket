@@ -1932,7 +1932,7 @@ nonisolated enum ContainerProvisioner {
                 fi
             fi
             if ! ls "$THEOS/sdks"/*.sdk >/dev/null 2>&1; then
-                "$THEOS/bin/install-sdk" latest
+                curl -fSL "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS14.5.sdk.tar.xz" | tar -xJf - -C "$THEOS/sdks" || "$THEOS/bin/install-sdk" latest
             fi
             mkdir -p "$HOME/projects"
         '

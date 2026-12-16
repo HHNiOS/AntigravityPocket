@@ -596,7 +596,6 @@ struct AntigravityIDEView: View {
                 Color(red: 0.03, green: 0.03, blue: 0.04).ignoresSafeArea()
 
                 VStack(spacing: 0) {
-                    projectHeaderBar
                     if !openTabs.isEmpty {
                         openTabsStrip
                     }
@@ -610,12 +609,22 @@ struct AntigravityIDEView: View {
                     Button {
                         showExplorerSheet = true
                     } label: {
-                        Image(systemName: "sidebar.left")
-                            .foregroundColor(.white)
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                            Text(folderDisplayTitle)
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(.secondary)
+                        }
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 14) {
                         if let tab = activeTab, tab.isDirty {
                             Button {
                                 saveActiveTab()
@@ -623,13 +632,6 @@ struct AntigravityIDEView: View {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundColor(Color(red: 0.133, green: 0.773, blue: 0.369))
                             }
-                        }
-
-                        Button {
-                            showIDESettingsSheet = true
-                        } label: {
-                            Image(systemName: "textformat.size")
-                                .foregroundColor(Color(white: 0.85))
                         }
 
                         Button {
@@ -780,63 +782,6 @@ struct AntigravityIDEView: View {
 
     // MARK: - Subviews
 
-    private var projectHeaderBar: some View {
-        HStack(spacing: 10) {
-            Button {
-                showExplorerSheet = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "folder.fill")
-                        .font(.system(size: 12))
-                        .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
-                    Text(folderDisplayTitle)
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .background(Color(red: 0.11, green: 0.11, blue: 0.14))
-                .cornerRadius(8)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.10), lineWidth: 1))
-            }
-
-            Text(source.rawValue)
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .foregroundColor(Color(white: 0.78))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(0.06))
-                .cornerRadius(6)
-
-            Spacer()
-
-            Button {
-                openCurrentFolderInTerminal(command: nil)
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text("cd")
-                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                }
-                .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .background(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.13))
-                .cornerRadius(8)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.35), lineWidth: 1))
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color(red: 0.08, green: 0.08, blue: 0.10))
-        .overlay(Rectangle().frame(height: 1).foregroundColor(Color.white.opacity(0.08)), alignment: .bottom)
-    }
-
     private var folderDisplayTitle: String {
         if currentFolder.isEmpty {
             return source == .ubuntu ? "~" : "Workspace"
@@ -846,45 +791,78 @@ struct AntigravityIDEView: View {
 
     private var openTabsStrip: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    ForEach(openTabs) { tab in
-                        let isActive = tab.id == activeTabID
-                        let lang = IDESyntaxHighlighter.languageBadge(for: tab.name)
-                        HStack(spacing: 6) {
-                            Button {
-                                activeTabID = tab.id
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(tab.isDirty ? Color.orange : lang.color)
-                                        .frame(width: 7, height: 7)
-                                    Text(tab.name)
-                                        .font(.system(size: 12, weight: isActive ? .semibold : .regular, design: .monospaced))
-                                        .foregroundColor(isActive ? .white : Color(white: 0.58))
-                                        .lineLimit(1)
+            HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(openTabs) { tab in
+                            let isActive = tab.id == activeTabID
+                            let lang = IDESyntaxHighlighter.languageBadge(for: tab.name)
+                            HStack(spacing: 6) {
+                                Button {
+                                    activeTabID = tab.id
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(tab.isDirty ? Color.orange : lang.color)
+                                            .frame(width: 7, height: 7)
+                                        Text(tab.name)
+                                            .font(.system(size: 12, weight: isActive ? .semibold : .regular, design: .monospaced))
+                                            .foregroundColor(isActive ? .white : Color(white: 0.58))
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Button {
+                                    closeTab(tab.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(isActive ? Color(white: 0.75) : Color(white: 0.45))
                                 }
                             }
-                            Button {
-                                closeTab(tab.id)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundColor(isActive ? Color(white: 0.75) : Color(white: 0.45))
-                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(isActive ? Color(red: 0.13, green: 0.14, blue: 0.18) : Color(red: 0.07, green: 0.07, blue: 0.09))
+                            .cornerRadius(8)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(isActive ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.65) : Color.white.opacity(0.06), lineWidth: 1)
+                            )
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(isActive ? Color(red: 0.13, green: 0.14, blue: 0.18) : Color(red: 0.07, green: 0.07, blue: 0.09))
-                        .cornerRadius(8)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(isActive ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.65) : Color.white.opacity(0.06), lineWidth: 1)
-                        )
+                    }
+                    .padding(.leading, 12)
+                    .padding(.vertical, 7)
+                }
+
+                HStack(spacing: 6) {
+                    Button {
+                        showNewFileAlert = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Color(white: 0.8))
+                            .frame(width: 28, height: 28)
+                            .background(Color.white.opacity(0.06))
+                            .cornerRadius(7)
+                    }
+
+                    Button {
+                        openCurrentFolderInTerminal(command: nil)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("cd")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        }
+                        .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                        .padding(.horizontal, 8)
+                        .frame(height: 28)
+                        .background(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.14))
+                        .cornerRadius(7)
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.35), lineWidth: 1))
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(.trailing, 12)
             }
             .background(Color(red: 0.055, green: 0.055, blue: 0.07))
             Rectangle().frame(height: 1).foregroundColor(Color.white.opacity(0.08))
@@ -1005,6 +983,18 @@ struct AntigravityIDEView: View {
                             .background(Color.white.opacity(0.08))
                             .cornerRadius(12)
                     }
+                }
+
+                Button {
+                    openCurrentFolderInTerminal(command: nil)
+                } label: {
+                    Label(IDEL10n.t("cd to Folder in Terminal", "Mở thư mục ở Terminal (cd)"), systemImage: "terminal")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                        .padding(.horizontal, 14)
+                        .frame(height: 36)
+                        .background(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.12))
+                        .cornerRadius(10)
                 }
                 Spacer()
             }

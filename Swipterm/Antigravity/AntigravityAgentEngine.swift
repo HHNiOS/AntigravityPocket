@@ -729,7 +729,7 @@ final class AntigravityAgentEngine: ObservableObject {
         }
     }
 
-    func installPocketTheos(sdkVersion: String = "16.5", system: LinuxSystem) async {
+    func installPocketTheos(sdkVersion: String = "14.5", system: LinuxSystem) async {
         guard !isInstallingTheos else { return }
         guard system.state == .running else {
             theosInstallLog = "Ubuntu VM is not running yet. Boot Ubuntu first."
@@ -1670,7 +1670,7 @@ final class AntigravityAgentEngine: ObservableObject {
 
     private nonisolated static func buildPocketTheosInstallScript(targetUser: String, sdkVersion: String) -> String {
         let safeUser = shellQuote(targetUser.isEmpty ? "root" : targetUser)
-        let safeSDK = ["16.5", "15.6", "14.5"].contains(sdkVersion) ? sdkVersion : "16.5"
+        let safeSDK = ["14.5", "15.6", "16.5"].contains(sdkVersion) ? sdkVersion : "14.5"
         return #"""
         set -eu
         TARGET_USER=\#(safeUser)
@@ -2045,7 +2045,7 @@ final class AntigravityAgentEngine: ObservableObject {
                 DEST="./$NAME"
                 mkdir -p "$DEST"
                 SDK_NUM=$(ls -1 "$THEOS/sdks" 2>/dev/null | sed -n 's/^iPhoneOS\([0-9.]*\)\.sdk$/\1/p' | sort -V | tail -n 1)
-                SDK_NUM="${SDK_NUM:-16.5}"
+                SDK_NUM="${SDK_NUM:-14.5}"
                 SCHEME_LINE=""
                 ARCH_VAL="arm64"
                 if [ "$KIND" = "jailed" ]; then
