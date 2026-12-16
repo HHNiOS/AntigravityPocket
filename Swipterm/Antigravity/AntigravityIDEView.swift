@@ -1169,7 +1169,7 @@ struct AntigravityIDEView: View {
 
         Task {
             do {
-                guard let data = try await system.guestFileSystem?.readFile(path) else {
+                guard let data = try await system.guestFileSystem?.contents(of: path) else {
                     statusBanner = IDEL10n.t("Ubuntu is not booted yet.", "Ubuntu chưa được khởi động.")
                     return
                 }
