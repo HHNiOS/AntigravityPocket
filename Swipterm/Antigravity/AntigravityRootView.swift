@@ -137,6 +137,7 @@ private struct AGAgentView: View {
     @State private var showTheosSheet = false
     @State private var pendingImages: [Data] = []
     @State private var showSkillBrowser = false
+    @State private var didInitialSync = false
     @FocusState private var isPromptFocused: Bool
 
     private var activeSlashQuery: String? {
@@ -201,11 +202,15 @@ private struct AGAgentView: View {
             }
             .navigationTitle(agent.currentSessionTitle)
             .navigationBarTitleDisplayMode(.inline)
-            .task {
-                await agent.fetchAvailableModels(system: system)
-                if system.state == .running {
-                    await agent.refreshAgyAuthStatus(system: system)
-                    await agent.refreshPocketTheosStatus(system: system)
+            .onAppear {
+                guard !didInitialSync else { return }
+                didInitialSync = true
+                Task {
+                    await agent.fetchAvailableModels(system: system)
+                    if system.state == .running {
+                        await agent.refreshAgyAuthStatus(system: system)
+                        await agent.refreshPocketTheosStatus(system: system)
+                    }
                 }
             }
             .onChangeCompat(of: system.state) { newState in

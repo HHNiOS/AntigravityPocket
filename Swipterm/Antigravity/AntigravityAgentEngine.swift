@@ -1461,8 +1461,10 @@ final class AntigravityAgentEngine: ObservableObject {
             let termination = await withTaskCancellationHandler {
                 await process.termination
             } onCancel: {
-                try? process.send(.kill)
-                terminal.close()
+                Task.detached(priority: .utility) {
+                    try? process.send(.kill)
+                    terminal.close()
+                }
             }
             let timedOut = timeoutTask.isCancelled == false && {
                 if case let .signaled(sig) = termination, sig.rawValue == 9 { return true }
