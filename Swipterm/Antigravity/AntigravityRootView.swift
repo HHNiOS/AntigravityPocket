@@ -1931,6 +1931,21 @@ private struct AGFilesView: View {
                                     Label("Extract Archive", systemImage: "archivebox")
                                 }
                             }
+                            Button {
+                                exportItem(item, asShare: false)
+                            } label: {
+                                Label(
+                                    item.isDirectory
+                                        ? AGL10n.t("Export Folder (.zip) to iPhone", "Xuất thư mục (.zip) ra iPhone")
+                                        : AGL10n.t("Save to iPhone Files", "Lưu vào Tệp iPhone"),
+                                    systemImage: "square.and.arrow.up"
+                                )
+                            }
+                            Button {
+                                exportItem(item, asShare: true)
+                            } label: {
+                                Label(AGL10n.t("Share...", "Chia sẻ..."), systemImage: "square.and.arrow.up.on.square")
+                            }
                             Button(role: .destructive) {
                                 deleteItem(item)
                             } label: {
@@ -1981,6 +1996,21 @@ private struct AGFilesView: View {
                                 Button("/tmp") { loadUbuntuDir("/tmp") }
                                 Divider()
                                 Button("Refresh") { loadUbuntuDir(ubuntuPath) }
+                                if !ubuntuPath.isEmpty && ubuntuPath != "/" {
+                                    Button {
+                                        let name = (ubuntuPath as NSString).lastPathComponent
+                                        let currentFolderItem = AGWorkspaceFile(
+                                            id: ubuntuPath,
+                                            name: name.isEmpty ? "ubuntu_folder" : name,
+                                            relativePath: ubuntuPath,
+                                            isDirectory: true,
+                                            size: 0
+                                        )
+                                        exportItem(currentFolderItem, asShare: false)
+                                    } label: {
+                                        Label(AGL10n.t("Export Current Folder (.zip)", "Xuất thư mục này (.zip)"), systemImage: "square.and.arrow.up")
+                                    }
+                                }
                             } label: {
                                 Image(systemName: "arrow.clockwise.circle")
                             }
@@ -2297,6 +2327,72 @@ private struct AGFilesView: View {
                 alertMessage = "Extracted to \(dest)/"
             } catch {
                 alertMessage = "Extract failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func exportItem(_ item: AGWorkspaceFile, asShare: Bool) {
+        let stagingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AGExport-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        if mode == .workspace {
+            let srcURL = workspace.rootURL.appendingPathComponent(item.relativePath, isDirectory: item.isDirectory)
+            let destURL = stagingDir.appendingPathComponent(item.name, isDirectory: item.isDirectory)
+            Task {
+                defer { try? FileManager.default.removeItem(at: stagingDir) }
+                do {
+                    try FileManager.default.copyItem(at: srcURL, to: destURL)
+                    if asShare {
+                        try await HostModalPresenter.share([.file(destURL)])
+                    } else {
+                        _ = try await HostModalPresenter.presentDocumentPicker(.export([destURL]))
+                    }
+                } catch {
+                    alertMessage = AGL10n.t("Export failed: \(error.localizedDescription)", "Xuất thất bại: \(error.localizedDescription)")
+                }
+            }
+            return
+        }
+
+        Task {
+            defer { try? FileManager.default.removeItem(at: stagingDir) }
+            guard let fs = system.guestFileSystem else {
+                alertMessage = AGL10n.t("Ubuntu filesystem is not ready.", "Hệ thống tệp Ubuntu chưa sẵn sàng.")
+                return
+            }
+            do {
+                let exportURL: URL
+                if item.isDirectory {
+                    let parent = (item.relativePath as NSString).deletingLastPathComponent
+                    let safeParent = parent.isEmpty ? "/" : parent
+                    let baseName = item.name.isEmpty ? "folder" : item.name
+                    let guestZip = "/var/tmp/ag_export_\(UUID().uuidString).zip"
+                    let cmd = """
+                    EXPORT_PARENT=\(shellQuote(safeParent))
+                    EXPORT_NAME=\(shellQuote(baseName))
+                    EXPORT_OUT=\(shellQuote(guestZip))
+                    rm -f "$EXPORT_OUT"
+                    cd "$EXPORT_PARENT" && (zip -rq "$EXPORT_OUT" "$EXPORT_NAME" 2>/dev/null || python3 -c "import os, zipfile; out=os.environ['EXPORT_OUT']; root=os.environ['EXPORT_NAME']; z=zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED); [z.write(os.path.join(r, f)) for r, _, fs in os.walk(root) for f in fs]; z.close()")
+                    """
+                    _ = await agent.runUbuntuShell(cmd, system: system, timeoutSeconds: 120)
+                    let data = try await fs.contents(of: guestZip)
+                    _ = await agent.runUbuntuShell("rm -f \(shellQuote(guestZip))", system: system, timeoutSeconds: 15)
+                    exportURL = stagingDir.appendingPathComponent("\(baseName).zip")
+                    try data.write(to: exportURL, options: .atomic)
+                } else {
+                    let data = try await fs.contents(of: item.relativePath)
+                    exportURL = stagingDir.appendingPathComponent(item.name)
+                    try data.write(to: exportURL, options: .atomic)
+                }
+
+                if asShare {
+                    try await HostModalPresenter.share([.file(exportURL)])
+                } else {
+                    _ = try await HostModalPresenter.presentDocumentPicker(.export([exportURL]))
+                }
+            } catch {
+                alertMessage = AGL10n.t("Export failed: \(error.localizedDescription)", "Xuất thất bại: \(error.localizedDescription)")
             }
         }
     }
