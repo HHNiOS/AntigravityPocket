@@ -5,6 +5,10 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-latest
@@ -12,13 +16,33 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Cache SwiftPM Packages
+        uses: actions/cache@v4
+        with:
+          path: .spm-cache
+          key: spm-${{ runner.os }}-${{ hashFiles('Swipterm.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Swipterm.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            spm-${{ runner.os }}-
+
+      - name: Cache Xcode DerivedData
+        uses: actions/cache@v4
+        with:
+          path: .derived-data
+          key: dd-${{ runner.os }}-${{ hashFiles('Swipterm.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Swipterm.xcodeproj/project.pbxproj') }}-${{ github.sha }}
+          restore-keys: |
+            dd-${{ runner.os }}-${{ hashFiles('Swipterm.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Swipterm.xcodeproj/project.pbxproj') }}-
+            dd-${{ runner.os }}-
+
       - name: Build Sideload Archive
         run: |
+          rm -rf build/AntigravityPocket.xcarchive build/Payload build/AntigravityPocket-unsigned.ipa
           xcodebuild -project Swipterm.xcodeproj \
             -scheme Swipterm \
             -configuration Release \
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -derivedDataPath .derived-data \
             -skipPackagePluginValidation \
             -skipMacroValidation \
             -archivePath build/AntigravityPocket.xcarchive \
