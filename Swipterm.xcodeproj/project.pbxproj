@@ -570,8 +570,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/swipt-automation/SwiptermKit";
 			requirement = {
-				kind = upToNextMinorVersion;
-				minimumVersion = 0.2.2026120804;
+				kind = exactVersion;
+				version = 0.2.2026120303;
 			};
 		};
 		5D0000000000000000000A06 /* XCRemoteSwiftPackageReference "GRDB" */ = {
