@@ -1147,8 +1147,14 @@ private struct AGProviderSettingsSheet: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                system.pendingOpenURL = nil
                 if agent.isAgyAuthRunning && agent.agyAuthURL != nil {
                     tryAutoPasteOAuthCodeFromClipboard()
+                }
+                if provider == .antigravityCLI {
+                    Task {
+                        await agent.refreshAgyAuthStatus(system: system)
+                    }
                 }
             }
             .onAppear {

@@ -515,7 +515,12 @@ final class AntigravityAgentEngine: ObservableObject {
                     exit 0
                 fi
                 echo "__AGY_OAUTH_WAIT__"
-                BROWSER=/bin/true TERM=dumb NO_COLOR=1 exec agy login
+                FAKE_BIN="/var/tmp/agy_nobrowser"
+                mkdir -p "$FAKE_BIN"
+                for b in xdg-open open sensible-browser x-www-browser gio; do
+                    ln -sf /bin/true "$FAKE_BIN/$b"
+                done
+                PATH="$FAKE_BIN:$PATH" BROWSER=/bin/true TERM=dumb NO_COLOR=1 exec agy login
                 """
                 // Wide 2048-column PTY prevents long Google OAuth2 URLs from wrapping across lines
                 let handle = try await system.openSession(columns: 2048, rows: 24, command: cmd)
