@@ -8,11 +8,29 @@ import UniformTypeIdentifiers
 
 private enum AGL10n {
     static var isVietnamese: Bool {
-        Locale.preferredLanguages.first?.lowercased().hasPrefix("vi") == true
+        let pref = UserDefaults.standard.string(forKey: "ag_app_language") ?? "auto"
+        switch pref {
+        case "vi": return true
+        case "en": return false
+        default:
+            return Locale.preferredLanguages.first?.lowercased().hasPrefix("vi") == true
+        }
     }
 
     static func t(_ en: String, _ vi: String) -> String {
         isVietnamese ? vi : en
+    }
+}
+
+private enum AGAppearance {
+    static func accentColor(for key: String) -> Color {
+        switch key {
+        case "green": return Color(red: 0.133, green: 0.773, blue: 0.369)
+        case "purple": return Color(red: 0.68, green: 0.48, blue: 1.0)
+        case "orange": return Color(red: 0.98, green: 0.58, blue: 0.22)
+        case "white": return .white
+        default: return Color(red: 0.22, green: 0.74, blue: 0.97)
+        }
     }
 }
 
@@ -27,6 +45,7 @@ struct AntigravityRootView: View {
     @State private var pendingAttachments: [String] = []
     @State private var pendingPromptText: String = ""
     @State private var pendingIDEFile: (path: String, source: IDEWorkspaceSource)?
+    @AppStorage("ag_accent_color") private var accentKey = "cyan"
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -108,7 +127,7 @@ struct AntigravityRootView: View {
                 }
                 .tag(3)
         }
-        .tint(.white)
+        .tint(AGAppearance.accentColor(for: accentKey))
         .preferredColorScheme(.dark)
         .onChangeCompat(of: selectedTab) { _ in
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -1739,6 +1758,7 @@ private struct AGMarkdownView: View {
 
 private struct AGRichTextBlock: View {
     let text: String
+    @AppStorage("ag_chat_font_size") private var chatFontSize: Double = 14.5
 
     private var normalizedLines: [String] {
         let raw = text
@@ -1797,11 +1817,12 @@ private struct AGRichTextBlock: View {
         } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
             HStack(alignment: .top, spacing: 6) {
                 Text("•")
-                    .font(.system(size: 14.5, weight: .bold))
+                    .font(.system(size: CGFloat(chatFontSize), weight: .bold))
                     .foregroundColor(Color(white: 0.65))
                 inlineMarkdown(String(trimmed.dropFirst(2)))
-                    .font(.system(size: 14.5))
-                    .foregroundColor(Color(white: 0.90))
+                    .font(.system(size: CGFloat(chatFontSize)))
+                    .lineSpacing(3)
+                    .foregroundColor(Color(white: 0.92))
             }
         } else if trimmed.hasPrefix("> ") {
             HStack(spacing: 8) {
@@ -1809,14 +1830,16 @@ private struct AGRichTextBlock: View {
                     .fill(Color.white.opacity(0.28))
                     .frame(width: 3)
                 inlineMarkdown(String(trimmed.dropFirst(2)))
-                    .font(.system(size: 14))
-                    .foregroundColor(Color(white: 0.78))
+                    .font(.system(size: CGFloat(max(12, chatFontSize - 0.5))))
+                    .lineSpacing(2.5)
+                    .foregroundColor(Color(white: 0.80))
             }
             .padding(.vertical, 2)
         } else {
             inlineMarkdown(rawLine)
-                .font(.system(size: 14.5))
-                .foregroundColor(Color(white: 0.90))
+                .font(.system(size: CGFloat(chatFontSize)))
+                .lineSpacing(3)
+                .foregroundColor(Color(white: 0.92))
         }
     }
 

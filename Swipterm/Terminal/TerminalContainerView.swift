@@ -27,6 +27,8 @@ struct TerminalContainerView: View {
             )
             .ignoresSafeArea()
             .modifier(HorizontalBarsOnlyModifier())
+            .background(Color(red: 0.03, green: 0.03, blue: 0.04).ignoresSafeArea())
+            .preferredColorScheme(.dark)
             .background {
                 if isRunning {
                     TerminalKeyboardShortcuts(

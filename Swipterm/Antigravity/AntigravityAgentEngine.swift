@@ -1676,6 +1676,10 @@ final class AntigravityAgentEngine: ObservableObject {
             exitCode = Int(tag.replacingOccurrences(of: "__AGY_EXIT__:", with: "")) ?? 0
             cleaned.removeSubrange(exitRange)
         }
+        let shouldFilter = UserDefaults.standard.object(forKey: "ag_filter_agy_noise") as? Bool ?? true
+        if shouldFilter {
+            cleaned = Self.filterAgyNoiseLines(cleaned)
+        }
         cleaned = cleaned
             .replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1687,6 +1691,27 @@ final class AntigravityAgentEngine: ObservableObject {
         }
         let usedLabel = (trimmedModel.isEmpty || trimmedModel == "agy-default") ? "default" : trimmedModel
         return (cleaned, usedLabel)
+    }
+
+    private nonisolated static func filterAgyNoiseLines(_ text: String) -> String {
+        let dropPatterns = [
+            #"^root agent idle;\s*waiting for \d+ background task\(s\) to finish.*$"#,
+            #"^waiting for \d+ background task\(s\).*$"#,
+            #"^\[?background task\(s\) running.*$"#,
+            #"^resuming root agent.*$"#,
+        ]
+        let lines = text.components(separatedBy: "\n")
+        let kept = lines.filter { line in
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if t.isEmpty { return true }
+            for pat in dropPatterns {
+                if t.range(of: pat, options: .regularExpression) != nil {
+                    return false
+                }
+            }
+            return true
+        }
+        return kept.joined(separator: "\n")
     }
 
     private nonisolated static func stripANSI(_ text: String) -> String {
