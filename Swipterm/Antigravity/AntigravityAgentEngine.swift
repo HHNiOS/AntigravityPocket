@@ -443,11 +443,18 @@ final class AntigravityAgentEngine: ObservableObject {
         let lines = block.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let exitZero = lines.first(where: { $0.hasPrefix("EXIT:") }) == "EXIT:0"
         let infoLines = lines.filter { !$0.hasPrefix("EXIT:") }
-        let summary = infoLines.joined(separator: " ")
+        let rawSummary = infoLines.joined(separator: " ")
+        let cleanSummary: String = {
+            if let emailRange = rawSummary.range(of: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, options: .regularExpression) {
+                return String(rawSummary[emailRange])
+            }
+            let filtered = infoLines.filter { !$0.hasPrefix("W") && !$0.contains("composite_token_storage") && !$0.contains("freedesktop.secrets") }
+            return filtered.joined(separator: " ")
+        }()
 
         isAgySignedIn = exitZero
         if exitZero {
-            agyAccountSummary = summary.isEmpty ? "Google Account (Signed in)" : summary
+            agyAccountSummary = cleanSummary.isEmpty ? "Google Account (Signed in)" : cleanSummary
             if !isAgyAuthRunning {
                 agyAuthStatus = "Signed in: \(agyAccountSummary)"
             }

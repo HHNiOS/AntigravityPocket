@@ -846,16 +846,16 @@ private struct AGProviderSettingsSheet: View {
 
                         if let authURL = agent.agyAuthURL {
                             Button {
-                                safariAuthItem = AGOAuthURLItem(url: authURL)
+                                UIApplication.shared.open(authURL)
                             } label: {
-                                Label("Open Google Login (In-App)", systemImage: "safari.fill")
+                                Label(AGL10n.t("Open in Safari", "Mở lại trong Safari"), systemImage: "safari.fill")
                                     .foregroundColor(.cyan)
                             }
 
                             Button {
-                                UIApplication.shared.open(authURL)
+                                safariAuthItem = AGOAuthURLItem(url: authURL)
                             } label: {
-                                Label("Open in External Safari", systemImage: "arrow.up.right.square")
+                                Label(AGL10n.t("Open In-App Browser", "Mở trình duyệt trong app"), systemImage: "globe")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -1137,8 +1137,8 @@ private struct AGProviderSettingsSheet: View {
                     .ignoresSafeArea()
             }
             .onChangeCompat(of: agent.agyAuthURLTrigger) { _ in
-                if let url = agent.agyAuthURL, safariAuthItem == nil {
-                    safariAuthItem = AGOAuthURLItem(url: url)
+                if let url = agent.agyAuthURL {
+                    UIApplication.shared.open(url)
                 }
             }
             .onChangeCompat(of: agent.isAgySignedIn) { signedIn in
