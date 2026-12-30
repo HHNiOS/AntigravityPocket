@@ -130,6 +130,7 @@ private struct AGAgentView: View {
 
     @State private var promptText = ""
     @State private var showKeySheet = false
+    @State private var showModelPickerSheet = false
     @State private var keyDraft = ""
     @State private var showSessionsSheet = false
     @State private var showWorkspacePicker = false
@@ -336,6 +337,20 @@ private struct AGAgentView: View {
                 AGPhotoPickerSheet { pickedData in
                     pendingImages.append(contentsOf: pickedData)
                 }
+            }
+            .sheet(isPresented: $showModelPickerSheet) {
+                AGModelPickerSheet(
+                    agent: agent,
+                    system: system,
+                    isPresented: $showModelPickerSheet,
+                    onOpenProviderSettings: {
+                        showModelPickerSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            keyDraft = agent.apiKey
+                            showKeySheet = true
+                        }
+                    }
+                )
             }
             .onChangeCompat(of: pendingPromptText) { newText in
                 let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -584,56 +599,18 @@ private struct AGAgentView: View {
                         .cornerRadius(8)
                 }
 
-                Menu {
-                    Menu("Provider: \(agent.selectedProvider.displayName)") {
-                        ForEach(AGAIProvider.allCases) { p in
-                            Button {
-                                agent.switchProvider(p, system: system)
-                            } label: {
-                                HStack {
-                                    Text(p.displayName)
-                                    if agent.selectedProvider == p { Image(systemName: "checkmark") }
-                                }
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    ForEach(agent.availableModels, id: \.self) { m in
-                        Button {
-                            agent.selectModel(m, system: system)
-                        } label: {
-                            HStack {
-                                Text(m == "agy-default" ? "Auto (Account Default)" : m)
-                                if agent.selectedModel == m { Image(systemName: "checkmark") }
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    Button {
-                        Task { await agent.fetchAvailableModels(system: system) }
-                    } label: {
-                        Label("Refresh Model AI List", systemImage: "arrow.clockwise")
-                    }
-
-                    Button {
-                        keyDraft = agent.apiKey
-                        showKeySheet = true
-                    } label: {
-                        Label("Model AI & Provider Settings...", systemImage: "slider.horizontal.3")
-                    }
+                Button {
+                    isPromptFocused = false
+                    showModelPickerSheet = true
                 } label: {
                     HStack(spacing: 4) {
-                        Text("\(agent.selectedProvider.displayName) · \(agent.selectedModel)")
+                        Text(AGModelGroup.compactLabel(for: agent.selectedModel))
                             .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9))
                     }
-                    .foregroundColor(Color(white: 0.78))
+                    .foregroundColor(Color(white: 0.82))
                     .padding(.horizontal, 9)
                     .frame(height: 28)
                     .background(Color.white.opacity(0.06))
@@ -960,15 +937,48 @@ private struct AGProviderSettingsSheet: View {
                 }
 
                 Section {
-                    Picker("Model AI", selection: $selectedModelDraft) {
-                        ForEach(providerModelChoices, id: \.self) { m in
-                            Text(m == "agy-default" ? "Auto (Account Default)" : m).tag(m)
+                    let groupedChoices = AGModelGroup.group(providerModelChoices)
+                    let activeGroup = groupedChoices.first { $0.variants.contains(where: { $0.fullID == selectedModelDraft }) }
+
+                    Picker("Model AI", selection: Binding(
+                        get: { activeGroup?.baseID ?? selectedModelDraft },
+                        set: { newBase in
+                            if let grp = groupedChoices.first(where: { $0.baseID == newBase }) {
+                                let chosen = grp.preferredVariantID(matching: selectedModelDraft)
+                                selectedModelDraft = chosen
+                                agent.selectModel(chosen, for: provider, system: system)
+                            }
+                        }
+                    )) {
+                        ForEach(groupedChoices) { grp in
+                            Text(grp.displayName).tag(grp.baseID)
                         }
                     }
                     .pickerStyle(.menu)
-                    .onChangeCompat(of: selectedModelDraft) { chosen in
-                        guard !chosen.isEmpty else { return }
-                        agent.selectModel(chosen, for: provider, system: system)
+
+                    if let grp = activeGroup, grp.variants.count > 1 {
+                        HStack(spacing: 8) {
+                            Text(AGL10n.t("Thinking", "Mức suy nghĩ"))
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            ForEach(grp.variants) { v in
+                                let isSelected = (v.fullID == selectedModelDraft)
+                                Button {
+                                    selectedModelDraft = v.fullID
+                                    agent.selectModel(v.fullID, for: provider, system: system)
+                                } label: {
+                                    Text(v.tierLabel)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundColor(isSelected ? .black : .white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(isSelected ? Color.cyan : Color.white.opacity(0.08))
+                                        .cornerRadius(7)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
 
                     HStack(spacing: 8) {
@@ -1127,6 +1137,251 @@ private struct AGProviderSettingsSheet: View {
         lastAutoSubmittedCode = code
         authCodeInput = code
         agent.submitAgyAuthCode(code)
+    }
+}
+
+// MARK: - Grouped Model Picker (Stable Scroll + Thinking Tiers)
+
+private struct AGModelVariant: Identifiable, Hashable {
+    let fullID: String
+    let tierKey: String
+    var id: String { fullID }
+
+    var tierLabel: String {
+        switch tierKey.lowercased() {
+        case "minimal": "Min"
+        case "low": "Low"
+        case "medium": "Med"
+        case "high": "High"
+        case "xhigh": "XHigh"
+        case "max": "Max"
+        case "thinking": "Think"
+        default: tierKey.capitalized
+        }
+    }
+
+    var sortOrder: Int {
+        switch tierKey.lowercased() {
+        case "minimal": 0
+        case "low": 1
+        case "medium": 2
+        case "high": 3
+        case "xhigh": 4
+        case "max": 5
+        case "thinking": 6
+        default: 9
+        }
+    }
+}
+
+private struct AGModelGroup: Identifiable, Hashable {
+    let baseID: String
+    let displayName: String
+    let variants: [AGModelVariant]
+    var id: String { baseID }
+
+    private static let tierSuffixes = ["minimal", "low", "medium", "high", "xhigh", "max"]
+
+    static func split(_ fullID: String) -> (base: String, tier: String?) {
+        if fullID == "agy-default" {
+            return ("agy-default", nil)
+        }
+        let parts = fullID.split(separator: "-").map(String.init)
+        if parts.count >= 2, let last = parts.last?.lowercased(), tierSuffixes.contains(last) {
+            return (parts.dropLast().joined(separator: "-"), last)
+        }
+        return (fullID, nil)
+    }
+
+    static func displayTitle(for baseID: String) -> String {
+        if baseID == "agy-default" {
+            return AGL10n.t("Auto (Account Default)", "Tự động (Mặc định tài khoản)")
+        }
+        return baseID
+    }
+
+    static func compactLabel(for fullID: String) -> String {
+        if fullID == "agy-default" { return "Auto" }
+        let (base, tier) = split(fullID)
+        let shortBase = base.split(separator: "/").last.map(String.init) ?? base
+        if let tier {
+            let tierShort = AGModelVariant(fullID: fullID, tierKey: tier).tierLabel
+            return "\(shortBase) · \(tierShort)"
+        }
+        return shortBase
+    }
+
+    static func group(_ models: [String]) -> [AGModelGroup] {
+        var order: [String] = []
+        var map: [String: [AGModelVariant]] = [:]
+        var seenIDs = Set<String>()
+
+        for raw in models {
+            let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seenIDs.insert(id).inserted else { continue }
+            let (base, tier) = split(id)
+            if map[base] == nil {
+                order.append(base)
+                map[base] = []
+            }
+            map[base]?.append(AGModelVariant(fullID: id, tierKey: tier ?? "default"))
+        }
+
+        return order.map { base in
+            let sorted = (map[base] ?? []).sorted { $0.sortOrder < $1.sortOrder }
+            return AGModelGroup(baseID: base, displayName: displayTitle(for: base), variants: sorted)
+        }
+    }
+
+    func preferredVariantID(matching currentID: String) -> String {
+        let (_, curTier) = Self.split(currentID)
+        if let curTier, let matched = variants.first(where: { $0.tierKey.lowercased() == curTier.lowercased() }) {
+            return matched.fullID
+        }
+        if let med = variants.first(where: { $0.tierKey.lowercased() == "medium" }) {
+            return med.fullID
+        }
+        return variants.first?.fullID ?? baseID
+    }
+}
+
+private struct AGModelPickerSheet: View {
+    @ObservedObject var agent: AntigravityAgentEngine
+    let system: LinuxSystem
+    @Binding var isPresented: Bool
+    let onOpenProviderSettings: () -> Void
+
+    @State private var snapshotModels: [String] = []
+    @State private var searchText = ""
+    @State private var isRefreshing = false
+
+    private var groupedModels: [AGModelGroup] {
+        let all = AGModelGroup.group(snapshotModels)
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.baseID.localizedCaseInsensitiveContains(q) || $0.displayName.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        NavigationStackCompat {
+            VStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(AGAIProvider.allCases) { p in
+                            let active = (agent.selectedProvider == p)
+                            Button {
+                                agent.switchProvider(p, system: system)
+                                snapshotModels = agent.models(for: p)
+                            } label: {
+                                Text(p.displayName)
+                                    .font(.system(size: 12, weight: active ? .semibold : .regular))
+                                    .foregroundColor(active ? .black : .white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(active ? Color.cyan : Color.white.opacity(0.08))
+                                    .cornerRadius(8)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+                .background(Color(red: 0.06, green: 0.06, blue: 0.08))
+
+                List {
+                    ForEach(groupedModels) { group in
+                        let isGroupActive = group.variants.contains { $0.fullID == agent.selectedModel }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button {
+                                let target = group.preferredVariantID(matching: agent.selectedModel)
+                                agent.selectModel(target, system: system)
+                                if group.variants.count <= 1 {
+                                    isPresented = false
+                                }
+                            } label: {
+                                HStack {
+                                    Text(group.displayName)
+                                        .font(.system(size: 14, weight: isGroupActive ? .semibold : .regular, design: .monospaced))
+                                        .foregroundColor(isGroupActive ? .cyan : .white)
+                                    Spacer()
+                                    if isGroupActive && group.variants.count <= 1 {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(.cyan)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            if group.variants.count > 1 {
+                                HStack(spacing: 8) {
+                                    ForEach(group.variants) { variant in
+                                        let isSelected = (variant.fullID == agent.selectedModel)
+                                        Button {
+                                            agent.selectModel(variant.fullID, system: system)
+                                            isPresented = false
+                                        } label: {
+                                            Text(variant.tierLabel)
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundColor(isSelected ? .black : Color(white: 0.85))
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .background(isSelected ? Color.cyan : Color.white.opacity(0.08))
+                                                .cornerRadius(7)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                        }
+                        .padding(.vertical, 3)
+                        .listRowBackground(Color(red: 0.08, green: 0.08, blue: 0.10))
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .modifier(HideScrollContentBackgroundModifier())
+                .background(Color(red: 0.03, green: 0.03, blue: 0.04))
+            }
+            .background(Color(red: 0.03, green: 0.03, blue: 0.04))
+            .searchable(text: $searchText, prompt: AGL10n.t("Search models...", "Tìm model..."))
+            .navigationTitle(AGL10n.t("Select Model AI", "Chọn Model AI"))
+            .navigationBarTitleDisplayMode(.inline)
+            .preferredColorScheme(.dark)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(AGL10n.t("Close", "Đóng")) {
+                        isPresented = false
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 12) {
+                        Button {
+                            guard !isRefreshing else { return }
+                            isRefreshing = true
+                            Task {
+                                await agent.fetchAvailableModels(for: agent.selectedProvider, system: system)
+                                snapshotModels = agent.models(for: agent.selectedProvider)
+                                isRefreshing = false
+                            }
+                        } label: {
+                            if isRefreshing {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                        }
+                        Button {
+                            onOpenProviderSettings()
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                        }
+                    }
+                }
+            }
+            .onAppear {
+                snapshotModels = agent.models(for: agent.selectedProvider)
+            }
+        }
     }
 }
 
