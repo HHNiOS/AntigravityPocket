@@ -125,6 +125,7 @@ final class AntigravityAgentEngine: ObservableObject {
     @Published var agyAuthURLTrigger: Int = 0
     @Published var agyAuthStatus: String = ""
     @Published var isAgyAuthRunning = false
+    @Published var agyAuthNeedsManualCode = false
     @Published var isAgySignedIn = false
     @Published var agyAccountSummary: String = ""
 
@@ -137,6 +138,7 @@ final class AntigravityAgentEngine: ObservableObject {
     private var openCodeSessionID: String?
     private var agyAuthTerminal: LinuxTerminal?
     private var agyAuthTask: Task<Void, Never>?
+    private var agyAuthForwardedPort: UInt16?
     private var activeTask: Task<Void, Never>?
     private let sessionsFileURL: URL
     private let defaults = UserDefaults.standard
@@ -480,9 +482,17 @@ final class AntigravityAgentEngine: ObservableObject {
         }
         isAgyAuthRunning = true
         agyAuthURL = nil
-        agyAuthStatus = forceSwitchAccount ? "Switching Google account..." : "Preparing agy login..."
+        agyAuthNeedsManualCode = false
+        agyAuthForwardedPort = nil
+        agyAuthStatus = forceSwitchAccount ? "Đang đổi tài khoản Google..." : "Đang chuẩn bị đăng nhập agy..."
 
         agyAuthTask = Task { @MainActor in
+            defer {
+                if let port = self.agyAuthForwardedPort {
+                    system.network.setForwarding(ContainerPort(.tcp, port), enabled: false)
+                    self.agyAuthForwardedPort = nil
+                }
+            }
             do {
                 let logoutStep = forceSwitchAccount ? "TERM=dumb NO_COLOR=1 agy logout >/dev/null 2>&1 || true" : ""
                 let cmd = """
@@ -498,7 +508,7 @@ final class AntigravityAgentEngine: ObservableObject {
                     exit 0
                 fi
                 echo "__AGY_OAUTH_WAIT__"
-                BROWSER=/bin/true TERM=dumb NO_COLOR=1 exec agy login --no-browser
+                BROWSER=/bin/true TERM=dumb NO_COLOR=1 exec agy login
                 """
                 // Wide 2048-column PTY prevents long Google OAuth2 URLs from wrapping across lines
                 let handle = try await system.openSession(columns: 2048, rows: 24, command: cmd)
@@ -523,9 +533,17 @@ final class AntigravityAgentEngine: ObservableObject {
                         if let url = Self.extractOAuthURL(from: buffer) {
                             await MainActor.run {
                                 guard let self, self.agyAuthURL == nil else { return }
+                                if let port = Self.extractLoopbackPort(from: url) {
+                                    system.network.setForwarding(ContainerPort(.tcp, port), enabled: true)
+                                    self.agyAuthForwardedPort = port
+                                    self.agyAuthNeedsManualCode = false
+                                    self.agyAuthStatus = "Đăng nhập Google xong trình duyệt sẽ tự xác thực (không cần copy mã)."
+                                } else {
+                                    self.agyAuthNeedsManualCode = true
+                                    self.agyAuthStatus = "Đăng nhập Google, copy mã xác nhận rồi quay lại đây để tự dán."
+                                }
                                 self.agyAuthURL = url
                                 self.agyAuthURLTrigger &+= 1
-                                self.agyAuthStatus = "Sign in on Google, copy the code, and return here — it can paste in 1 tap."
                             }
                         }
                     }
@@ -575,6 +593,19 @@ final class AntigravityAgentEngine: ObservableObject {
             }
         }
         return nil
+    }
+
+    nonisolated static func extractLoopbackPort(from url: URL) -> UInt16? {
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let redirectRaw = items.first(where: { $0.name == "redirect_uri" })?.value,
+              let redirectComps = URLComponents(string: redirectRaw),
+              let host = redirectComps.host?.lowercased(),
+              host == "127.0.0.1" || host == "localhost" || host == "::1",
+              let port = redirectComps.port,
+              port > 0, port <= 65535 else {
+            return nil
+        }
+        return UInt16(port)
     }
 
     nonisolated static func extractOAuthCode(from raw: String) -> String {

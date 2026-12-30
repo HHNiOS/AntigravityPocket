@@ -839,26 +839,32 @@ private struct AGProviderSettingsSheet: View {
                                     .foregroundColor(.secondary)
                             }
 
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 8) {
-                                    TextField("Authorization code (4/...)", text: $authCodeInput)
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled()
-                                    Button("Paste & Verify") {
-                                        if let clip = UIPasteboard.general.string,
-                                           !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                            authCodeInput = AntigravityAgentEngine.extractOAuthCode(from: clip)
+                            if agent.agyAuthNeedsManualCode {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        TextField("Authorization code (4/...)", text: $authCodeInput)
+                                            .textInputAutocapitalization(.never)
+                                            .autocorrectionDisabled()
+                                        Button("Paste & Verify") {
+                                            if let clip = UIPasteboard.general.string,
+                                               !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                authCodeInput = AntigravityAgentEngine.extractOAuthCode(from: clip)
+                                            }
+                                            agent.submitAgyAuthCode(authCodeInput)
                                         }
-                                        agent.submitAgyAuthCode(authCodeInput)
+                                        .buttonStyle(.borderedProminent)
                                     }
-                                    .buttonStyle(.borderedProminent)
+                                    if !authCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        Button("Verify Typed Code") {
+                                            agent.submitAgyAuthCode(authCodeInput)
+                                        }
+                                        .font(.caption)
+                                    }
                                 }
-                                if !authCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Button("Verify Typed Code") {
-                                        agent.submitAgyAuthCode(authCodeInput)
-                                    }
+                            } else {
+                                Text(AGL10n.t("Auto-callback enabled — no copy/paste needed.", "Đã bật tự nhận callback — không cần copy/paste mã."))
                                     .font(.caption)
-                                }
+                                    .foregroundColor(.green)
                             }
                         }
 
@@ -896,7 +902,7 @@ private struct AGProviderSettingsSheet: View {
                     } header: {
                         Text("Antigravity CLI (Headless OAuth)")
                     } footer: {
-                        Text("Uses 'agy login --no-browser' (no heavy TUI). Tap Sign in: Google opens right in-app; copy the code and tap Done — the app auto-detects and verifies your clipboard code.")
+                        Text(AGL10n.t("Uses native loopback OAuth forwarding so Safari completes sign-in automatically with no copy/paste.", "Tự động mở cổng callback OAuth nội bộ để Safari đăng nhập xong là tự xác thực luôn, không cần copy/paste mã."))
                     }
 
                     let combinedStatus = !agent.agyAuthStatus.isEmpty ? agent.agyAuthStatus : cliStatus
@@ -1079,6 +1085,11 @@ private struct AGProviderSettingsSheet: View {
             .onChangeCompat(of: agent.agyAuthURLTrigger) { _ in
                 if let url = agent.agyAuthURL, safariAuthItem == nil {
                     safariAuthItem = AGOAuthURLItem(url: url)
+                }
+            }
+            .onChangeCompat(of: agent.isAgySignedIn) { signedIn in
+                if signedIn {
+                    safariAuthItem = nil
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
