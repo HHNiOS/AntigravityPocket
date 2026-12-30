@@ -719,7 +719,7 @@ nonisolated struct HostCommands: Sendable {
         _ location: CLLocation,
         accuracyAuthorization: CLAccuracyAuthorization,
         json: Bool,
-        to output: LinuxPipeWriter
+        to output: PipeWriter
     ) async throws {
         let line: Data
         if json {

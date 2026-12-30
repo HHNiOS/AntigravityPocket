@@ -809,7 +809,7 @@ final class AntigravityAgentEngine: ObservableObject {
         pgrep -af "opencode serve" || tail -n 10 /var/tmp/opencode.log
         """
         let output = await runInUbuntu(cmd, system: system)
-        system.network.setForwarding(LinuxPort(.tcp, 4096), enabled: true)
+        system.network.setForwarding(ContainerPort(.tcp, 4096), enabled: true)
         await fetchOpenCodeModels(baseOverride: baseURL(for: .opencode))
         return output
     }
@@ -1140,7 +1140,7 @@ final class AntigravityAgentEngine: ObservableObject {
                 }
             } else if selectedProvider == .opencode {
                 do {
-                    system.network.setForwarding(LinuxPort(.tcp, 4096), enabled: true)
+                    system.network.setForwarding(ContainerPort(.tcp, 4096), enabled: true)
                     let reply = try await sendViaOpenCode(prompt: enrichedPrompt, system: system)
                     messages.append(AGChatMessage(role: "assistant", text: reply, tools: ["opencode"]))
                     completedSuccessfully = true

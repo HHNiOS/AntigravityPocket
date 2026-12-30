@@ -394,8 +394,9 @@
                 do {
                     await Self.waitForFrames()
                     if isEnabled || client == nil {
-                        try await client?.enableJIT(bundleID: Bundle.main.bundleIdentifier!, pid: UInt64(getpid()))
-                        try await Self.prepareMemory()
+                        try await LinuxRuntime.prepareJIT { _ in
+                            try await client?.enableJIT(bundleID: Bundle.main.bundleIdentifier!, pid: UInt64(getpid()))
+                        }
                     }
                 } catch {
                     failure = error
@@ -437,16 +438,6 @@
             }
             let bridged = error as NSError
             return "\(bridged.domain) (\(bridged.code))"
-        }
-
-        private nonisolated static let prepareQueue = DispatchQueue(label: "io.nekohasekai.swipterm.jit-prepare")
-
-        private static func prepareMemory() async throws {
-            try await withCheckedThrowingContinuation { continuation in
-                prepareQueue.async {
-                    continuation.resume(with: Result { try LinuxRuntime.prepareJIT() })
-                }
-            }
         }
 
         private static func localIPv4Addresses() throws -> Set<String> {

@@ -113,10 +113,10 @@
             return await relay(
                 invocation,
                 pid: pid,
-                input: LinuxPipeWriter(fileDescriptor: pipes[0].write),
+                input: PipeWriter(fileDescriptor: pipes[0].write),
                 outputs: [
-                    (LinuxPipeReader(fileDescriptor: pipes[1].read), invocation.standardOutput),
-                    (LinuxPipeReader(fileDescriptor: pipes[2].read), invocation.standardError),
+                    (PipeReader(fileDescriptor: pipes[1].read), invocation.standardOutput),
+                    (PipeReader(fileDescriptor: pipes[2].read), invocation.standardError),
                 ],
                 terminate: { _ = kill(pid, SIGTERM) }
             )
@@ -124,7 +124,7 @@
 
         private static func runInTerminal(
             _ invocation: HostCommandInvocation,
-            size: LinuxTerminal.Size,
+            size: TerminalSize,
             executable: String,
             arguments: [String],
             environment: [String: String],
@@ -170,8 +170,8 @@
             return await relay(
                 invocation,
                 pid: pid,
-                input: LinuxPipeWriter(fileDescriptor: dup(masterFD)),
-                outputs: [(LinuxPipeReader(fileDescriptor: masterFD), invocation.standardOutput)],
+                input: PipeWriter(fileDescriptor: dup(masterFD)),
+                outputs: [(PipeReader(fileDescriptor: masterFD), invocation.standardOutput)],
                 terminate: { _ = kill(-pid, SIGHUP) },
                 exited: {
                     resizeTask.cancel()
@@ -184,8 +184,8 @@
         private static func relay(
             _ invocation: HostCommandInvocation,
             pid: pid_t,
-            input: LinuxPipeWriter,
-            outputs: [(source: LinuxPipeReader, destination: LinuxPipeWriter)],
+            input: PipeWriter,
+            outputs: [(source: PipeReader, destination: PipeWriter)],
             terminate: @escaping @Sendable () -> Void,
             exited: () async -> Void = {}
         ) async -> Int32 {

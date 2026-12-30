@@ -120,7 +120,7 @@ final class ContainerCreation: Identifiable {
     @PerceptionIgnored private let system: LinuxSystem
     @PerceptionIgnored private var task: Task<Void, Never>?
     @PerceptionIgnored private var terminal: LinuxTerminal?
-    @PerceptionIgnored private var terminalSize = LinuxTerminal.Size(columns: 40, rows: 24)
+    @PerceptionIgnored private var terminalSize = TerminalSize(columns: 40, rows: 24)
 
     init(job: Job, name: String, store: ContainerStore, system: LinuxSystem) {
         id = job.id
@@ -173,7 +173,7 @@ final class ContainerCreation: Identifiable {
         let job = Job(id: UUID().uuidString, source: source, metadata: metadata)
         store.save(job)
         if case let .create(creation) = request, let ssh = creation.software.ssh {
-            system.portForwarding.setForwarding(true, for: LinuxPort(.tcp, UInt16(ssh.port)), in: job.id)
+            system.portForwarding.setForwarding(true, for: ContainerPort(.tcp, UInt16(ssh.port)), in: job.id)
         }
         self.init(job: job, name: name, store: store, system: system)
     }
@@ -229,7 +229,7 @@ final class ContainerCreation: Identifiable {
     }
 
     func resizeTerminal(columns: UInt16, rows: UInt16) {
-        terminalSize = LinuxTerminal.Size(columns: columns, rows: rows)
+        terminalSize = TerminalSize(columns: columns, rows: rows)
         terminal?.resize(terminalSize)
         console.resize(columns: columns)
     }
@@ -547,7 +547,7 @@ final class ContainerCreation: Identifiable {
                 await console.append(visible)
             }
         }
-        let termination: LinuxProcess.Termination
+        let termination: ProcessTermination
         do {
             let process = try await spawn(ContainerProvisioner.configuration(terminal: terminal, request: request, release: release, interpreter: interpreter))
             termination = await withTaskCancellationHandler {

@@ -571,7 +571,7 @@
 			repositoryURL = "https://github.com/swipt-automation/SwiptermKit";
 			requirement = {
 				kind = exactVersion;
-				version = 0.2.2026120303;
+				version = 0.2.2026122903;
 			};
 		};
 		5D0000000000000000000A06 /* XCRemoteSwiftPackageReference "GRDB" */ = {
