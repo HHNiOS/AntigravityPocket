@@ -531,7 +531,7 @@ final class ContainerCreation: Identifiable {
         console: ConsoleBuffer,
         spawn: (LinuxProcess.Configuration) async throws -> LinuxProcess
     ) async throws {
-        let terminal = try runtime.makeTerminal(size: terminalSize)
+        let terminal = try await runtime.makeTerminal(size: terminalSize)
         self.terminal = terminal
         defer {
             terminal.close()

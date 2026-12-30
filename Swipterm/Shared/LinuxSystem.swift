@@ -326,7 +326,7 @@ final class LinuxSystem {
         guard let runtime, state == .running else {
             throw LinuxError.ESRCH
         }
-        let terminal = try runtime.makeTerminal(size: TerminalSize(columns: columns, rows: rows))
+        let terminal = try await runtime.makeTerminal(size: TerminalSize(columns: columns, rows: rows))
         do {
             let targetUser = user ?? store.activeContainer!.metadata.defaultUser
             let process = try await runtime.login(
