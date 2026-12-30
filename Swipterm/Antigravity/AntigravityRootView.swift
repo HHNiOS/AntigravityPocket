@@ -219,6 +219,35 @@ private struct AGAgentView: View {
 
                     composerBar
                 }
+
+                if showModelPickerSheet {
+                    Color.black.opacity(0.32)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                showModelPickerSheet = false
+                            }
+                        }
+
+                    VStack {
+                        Spacer()
+                        AGModelPopoverCard(
+                            agent: agent,
+                            system: system,
+                            isPresented: $showModelPickerSheet,
+                            onOpenProviderSettings: {
+                                showModelPickerSheet = false
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    keyDraft = agent.apiKey
+                                    showKeySheet = true
+                                }
+                            }
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 58)
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomLeading)))
+                }
             }
             .navigationTitle(agent.currentSessionTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -356,20 +385,6 @@ private struct AGAgentView: View {
                 AGPhotoPickerSheet { pickedData in
                     pendingImages.append(contentsOf: pickedData)
                 }
-            }
-            .sheet(isPresented: $showModelPickerSheet) {
-                AGModelPickerSheet(
-                    agent: agent,
-                    system: system,
-                    isPresented: $showModelPickerSheet,
-                    onOpenProviderSettings: {
-                        showModelPickerSheet = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            keyDraft = agent.apiKey
-                            showKeySheet = true
-                        }
-                    }
-                )
             }
             .onChangeCompat(of: pendingPromptText) { newText in
                 let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -620,7 +635,9 @@ private struct AGAgentView: View {
 
                 Button {
                     isPromptFocused = false
-                    showModelPickerSheet = true
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showModelPickerSheet.toggle()
+                    }
                 } label: {
                     let parts = AGModelGroup.pillParts(for: agent.selectedModel)
                     HStack(spacing: 4) {
@@ -1306,14 +1323,14 @@ private struct AGModelGroup: Identifiable, Hashable {
     }
 }
 
-private struct AGModelPickerSheet: View {
+private struct AGModelPopoverCard: View {
     @ObservedObject var agent: AntigravityAgentEngine
     let system: LinuxSystem
     @Binding var isPresented: Bool
     let onOpenProviderSettings: () -> Void
 
     @State private var snapshotModels: [String] = []
-    @State private var selectedEffortGroup: AGModelGroup?
+    @State private var expandedGroup: AGModelGroup?
     @State private var isRefreshing = false
 
     private var groupedModels: [AGModelGroup] {
@@ -1321,192 +1338,211 @@ private struct AGModelPickerSheet: View {
     }
 
     var body: some View {
-        NavigationStackCompat {
-            Group {
-                if let effortGroup = selectedEffortGroup {
-                    thinkingEffortView(for: effortGroup)
-                } else {
-                    modelListView
-                }
-            }
-            .background(Color(red: 0.055, green: 0.048, blue: 0.062).ignoresSafeArea())
-            .navigationTitle(selectedEffortGroup == nil ? AGL10n.t("Model", "Model") : AGL10n.t("Thinking effort", "Mức suy nghĩ"))
-            .navigationBarTitleDisplayMode(.inline)
-            .preferredColorScheme(.dark)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if selectedEffortGroup != nil {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                selectedEffortGroup = nil
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "chevron.left")
-                                Text(AGL10n.t("Model", "Model"))
-                            }
-                        }
-                    } else {
-                        Button(AGL10n.t("Close", "Đóng")) {
-                            isPresented = false
-                        }
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 14) {
-                        Button {
-                            guard !isRefreshing else { return }
-                            isRefreshing = true
-                            Task {
-                                await agent.fetchAvailableModels(for: agent.selectedProvider, system: system)
-                                snapshotModels = agent.models(for: agent.selectedProvider)
-                                isRefreshing = false
-                            }
-                        } label: {
-                            if isRefreshing {
-                                ProgressView()
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                        }
-                        Button {
-                            onOpenProviderSettings()
-                        } label: {
-                            Image(systemName: "slider.horizontal.3")
-                        }
-                    }
-                }
-            }
-            .onAppear {
-                snapshotModels = agent.models(for: agent.selectedProvider)
-            }
-        }
-        .modifier(AGCompactSheetDetents())
-    }
-
-    private var modelListView: some View {
-        VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(AGAIProvider.allCases) { p in
-                        let active = (agent.selectedProvider == p)
-                        Button {
-                            agent.switchProvider(p, system: system)
-                            snapshotModels = agent.models(for: p)
-                        } label: {
-                            Text(p.displayName)
-                                .font(.system(size: 12, weight: active ? .semibold : .regular))
-                                .foregroundColor(active ? .white : Color(white: 0.62))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(active ? Color.white.opacity(0.14) : Color.white.opacity(0.04))
-                                .cornerRadius(8)
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-            }
-
-            List {
-                Section {
-                    ForEach(groupedModels) { group in
-                        let activeVariant = group.variants.first { $0.fullID == agent.selectedModel }
-                        let isGroupActive = (activeVariant != nil)
-                        let shownTier: String? = {
-                            if let v = activeVariant, group.variants.count > 1 { return v.tierLabel }
-                            if group.variants.count > 1 {
-                                let pref = group.preferredVariantID(matching: agent.selectedModel)
-                                return group.variants.first(where: { $0.fullID == pref })?.tierLabel
-                            }
-                            return nil
-                        }()
-
-                        Button {
-                            if group.variants.count > 1 {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    selectedEffortGroup = group
-                                }
-                            } else if let only = group.variants.first {
-                                agent.selectModel(only.fullID, system: system)
-                                isPresented = false
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(group.displayName)
-                                    .font(.system(size: 15, weight: isGroupActive ? .semibold : .medium))
-                                    .foregroundColor(.white)
-                                if let shownTier {
-                                    Text(shownTier)
-                                        .font(.system(size: 14, weight: .regular))
-                                        .foregroundColor(Color(white: 0.55))
-                                }
-                                Spacer()
-                                if isGroupActive {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundColor(.white)
-                                }
-                                if group.variants.count > 1 {
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundColor(Color(white: 0.45))
-                                }
-                            }
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
-                        }
-                        .listRowBackground(Color(red: 0.095, green: 0.082, blue: 0.105))
-                    }
-                }
-            }
-            .listStyle(.insetGrouped)
-            .modifier(HideScrollContentBackgroundModifier())
-        }
-    }
-
-    private func thinkingEffortView(for group: AGModelGroup) -> some View {
-        List {
-            Section {
-                ForEach(group.variants) { variant in
-                    let isSelected = (variant.fullID == agent.selectedModel)
+        HStack(alignment: .bottom, spacing: 8) {
+            // Left floating card: Model list
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(AGL10n.t("Model", "Model"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Color(white: 0.56))
+                    Spacer()
                     Button {
-                        agent.selectModel(variant.fullID, system: system)
-                        isPresented = false
-                    } label: {
-                        HStack {
-                            Text(variant.tierLabel)
-                                .font(.system(size: 15.5, weight: isSelected ? .semibold : .regular))
-                                .foregroundColor(.white)
-                            Spacer()
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundColor(.white)
-                            }
+                        guard !isRefreshing else { return }
+                        isRefreshing = true
+                        Task {
+                            await agent.fetchAvailableModels(for: agent.selectedProvider, system: system)
+                            snapshotModels = agent.models(for: agent.selectedProvider)
+                            isRefreshing = false
                         }
-                        .padding(.vertical, 5)
-                        .contentShape(Rectangle())
+                    } label: {
+                        if isRefreshing {
+                            ProgressView()
+                                .scaleEffect(0.65)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(Color(white: 0.56))
+                        }
                     }
-                    .listRowBackground(Color(red: 0.095, green: 0.082, blue: 0.105))
+                    .padding(.trailing, 8)
+                    Button {
+                        onOpenProviderSettings()
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(white: 0.56))
+                    }
                 }
-            } header: {
-                Text(group.displayName)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(Color(white: 0.55))
-            }
-        }
-        .listStyle(.insetGrouped)
-        .modifier(HideScrollContentBackgroundModifier())
-    }
-}
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
 
-private struct AGCompactSheetDetents: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 16.0, *) {
-            content.presentationDetents([.medium, .large])
-        } else {
-            content
+                Rectangle()
+                    .fill(Color.white.opacity(0.08))
+                    .frame(height: 1)
+
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(groupedModels) { group in
+                            let activeVariant = group.variants.first { $0.fullID == agent.selectedModel }
+                            let isGroupActive = (activeVariant != nil)
+                            let isExpanded = (expandedGroup?.baseID == group.baseID)
+                            let shownTier: String? = {
+                                if let v = activeVariant, group.variants.count > 1 { return v.tierLabel }
+                                if group.variants.count > 1 {
+                                    let pref = group.preferredVariantID(matching: agent.selectedModel)
+                                    return group.variants.first(where: { $0.fullID == pref })?.tierLabel
+                                }
+                                return nil
+                            }()
+
+                            Button {
+                                if group.variants.count > 1 {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        expandedGroup = isExpanded ? nil : group
+                                    }
+                                } else if let only = group.variants.first {
+                                    agent.selectModel(only.fullID, system: system)
+                                    withAnimation(.easeOut(duration: 0.12)) {
+                                        isPresented = false
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(group.displayName)
+                                        .font(.system(size: 13.5, weight: isGroupActive ? .semibold : .medium))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                    if let shownTier {
+                                        Text(shownTier)
+                                            .font(.system(size: 12.5))
+                                            .foregroundColor(Color(white: 0.55))
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    if isGroupActive {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(.white)
+                                    }
+                                    if group.variants.count > 1 {
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundColor(isExpanded ? .white : Color(white: 0.45))
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 9)
+                                .background(
+                                    (isExpanded || isGroupActive)
+                                        ? Color.white.opacity(isExpanded ? 0.12 : 0.06)
+                                        : Color.clear
+                                )
+                                .cornerRadius(7)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(maxHeight: 280)
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.08))
+                    .frame(height: 1)
+
+                Button {
+                    onOpenProviderSettings()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(white: 0.58))
+                        Text(agent.selectedProvider.displayName)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(Color(white: 0.72))
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(Color(white: 0.45))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: expandedGroup != nil ? 232 : 290)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(Color(red: 0.085, green: 0.070, blue: 0.095))
+            .cornerRadius(13)
+            .overlay(
+                RoundedRectangle(cornerRadius: 13)
+                    .stroke(Color.white.opacity(0.11), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.55), radius: 18, x: 0, y: 8)
+
+            // Right floating submenu: Thinking effort (matches Antigravity desktop)
+            if let group = expandedGroup {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(AGL10n.t("Thinking effort", "Thinking effort"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Color(white: 0.56))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.08))
+                        .frame(height: 1)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(group.variants) { variant in
+                            let isSelected = (variant.fullID == agent.selectedModel)
+                            Button {
+                                agent.selectModel(variant.fullID, system: system)
+                                withAnimation(.easeOut(duration: 0.12)) {
+                                    isPresented = false
+                                }
+                            } label: {
+                                HStack {
+                                    Text(variant.tierLabel)
+                                        .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    if isSelected {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(.white)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(isSelected ? Color.white.opacity(0.10) : Color.clear)
+                                .cornerRadius(7)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(width: 132)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(Color(red: 0.085, green: 0.070, blue: 0.095))
+                .cornerRadius(13)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13)
+                        .stroke(Color.white.opacity(0.11), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.55), radius: 18, x: 0, y: 8)
+                .transition(.opacity.combined(with: .move(edge: .leading)))
+            }
+
+            Spacer(minLength: 0)
+        }
+        .onAppear {
+            snapshotModels = agent.models(for: agent.selectedProvider)
         }
     }
 }
