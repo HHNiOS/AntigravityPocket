@@ -1106,8 +1106,18 @@ private struct AGProviderSettingsSheet: View {
                     }
                 }
 
-                Section {
-                    Button(AGL10n.t("Save & Activate \(provider.displayName)", "Lưu & Kích hoạt \(provider.displayName)")) {
+            }
+            .navigationTitle("API, Model AI & Tools")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AGL10n.t("Close", "Đóng")) {
+                        agent.cancelAgyLogin()
+                        isPresented = false
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AGL10n.t("Save & Activate", "Lưu & Kích hoạt")) {
                         agent.saveProviderSettings(
                             provider: provider,
                             key: apiKey,
@@ -1118,16 +1128,7 @@ private struct AGProviderSettingsSheet: View {
                         )
                         isPresented = false
                     }
-                }
-            }
-            .navigationTitle("API, Model AI & Tools")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") {
-                        agent.cancelAgyLogin()
-                        isPresented = false
-                    }
+                    .font(.system(size: 15, weight: .semibold))
                 }
             }
             .sheet(item: $safariAuthItem, onDismiss: {
