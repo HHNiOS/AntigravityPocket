@@ -1090,8 +1090,8 @@ final class AntigravityAgentEngine: ObservableObject {
         messages.removeSubrange(idx...)
         rebuildHistoryFromMessages()
         persistCurrentSession()
-        await sendMessage(
-            prompt: trimmed,
+        await send(
+            trimmed,
             attachedFiles: files,
             attachedImages: images,
             workspace: workspace,
@@ -2937,7 +2937,7 @@ final class AntigravityAgentEngine: ObservableObject {
                         toolCallsByIndex[idx] = entry
                     }
                 }
-            } else if let message = choice["message"] as? [String: Any] {
+            } else if choice["message"] is [String: Any] {
                 await throttler.flushAndStop()
                 return json
             }
