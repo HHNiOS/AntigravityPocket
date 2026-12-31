@@ -3008,11 +3008,27 @@ private struct AGFilesView: View {
     private func deleteItem(_ item: AGWorkspaceFile) {
         if mode == .ubuntu {
             Task {
-                _ = await agent.runUbuntuShell("rm -rf \(shellQuote(item.relativePath))", system: system)
+                let qPath = shellQuote(item.relativePath)
+                let cmd = "(rm -rf \(qPath) 2>&1 || sudo -n rm -rf \(qPath) 2>&1) && echo '__RM_OK__'"
+                let out = await agent.runUbuntuShell(cmd, system: system)
+                if !out.contains("__RM_OK__") {
+                    let cleaned = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                    alertMessage = AGL10n.t(
+                        "Delete failed: \(cleaned.isEmpty ? "Unknown error" : cleaned)",
+                        "Xoá thất bại: \(cleaned.isEmpty ? "Lỗi không xác định" : cleaned)"
+                    )
+                }
                 loadUbuntuDir(ubuntuPath)
             }
         } else {
-            try? workspace.deleteItem(item.relativePath)
+            do {
+                try workspace.deleteItem(item.relativePath)
+            } catch {
+                alertMessage = AGL10n.t(
+                    "Delete failed: \(error.localizedDescription)",
+                    "Xoá thất bại: \(error.localizedDescription)"
+                )
+            }
         }
     }
 
@@ -3189,20 +3205,36 @@ private struct AGFilesView: View {
             Task {
                 let archive = item.relativePath
                 let parent = (archive as NSString).deletingLastPathComponent
-                let baseName = item.name.replacingOccurrences(of: "\\.(zip|tar\\.gz|tgz|tar\\.xz|txz|tar\\.bz2|tar)$", with: "", options: .regularExpression)
+                let baseName = AntigravityWorkspace.stripArchiveExtension(item.name)
                 let dest = parent == "/" ? "/\(baseName)" : "\(parent)/\(baseName)"
                 let qArchive = shellQuote(archive)
                 let qDest = shellQuote(dest)
                 let lower = item.name.lowercased()
                 let cmd: String
                 if lower.hasSuffix(".zip") {
-                    cmd = "mkdir -p \(qDest) && (unzip -o \(qArchive) -d \(qDest) || python3 -m zipfile -e \(qArchive) \(qDest))"
+                    cmd = "mkdir -p \(qDest) && (unzip -o \(qArchive) -d \(qDest) || python3 -m zipfile -e \(qArchive) \(qDest) || busybox unzip -o \(qArchive) -d \(qDest) || 7z x -y -o\(qDest) \(qArchive)) 2>&1 && echo '__EXTRACT_OK__'"
                 } else {
-                    cmd = "mkdir -p \(qDest) && tar -xf \(qArchive) -C \(qDest)"
+                    cmd = "mkdir -p \(qDest) && tar -xf \(qArchive) -C \(qDest) 2>&1 && echo '__EXTRACT_OK__'"
                 }
                 let out = await agent.runUbuntuShell(cmd, system: system)
-                alertMessage = "Extracted to \(dest)/\n\(out)"
-                loadUbuntuDir(ubuntuPath)
+                if out.contains("__EXTRACT_OK__") {
+                    alertMessage = "Extracted to \(dest)/"
+                    loadUbuntuDir(ubuntuPath)
+                    return
+                }
+                if let fs = system.guestFileSystem {
+                    do {
+                        try await extractViaGuestFileSystem(archivePath: archive, destPath: dest, fs: fs)
+                        alertMessage = "Extracted to \(dest)/"
+                        loadUbuntuDir(ubuntuPath)
+                        return
+                    } catch {
+                        alertMessage = "Extract failed: \(error.localizedDescription)"
+                        return
+                    }
+                }
+                let cleaned = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                alertMessage = "Extract failed: \(cleaned.isEmpty ? "Unknown error" : cleaned)"
             }
         } else {
             do {
@@ -3210,6 +3242,35 @@ private struct AGFilesView: View {
                 alertMessage = "Extracted to \(dest)/"
             } catch {
                 alertMessage = "Extract failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func extractViaGuestFileSystem(archivePath: String, destPath: String, fs: LinuxFileSystem) async throws {
+        let archiveData = try await fs.contents(of: archivePath)
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ag_extract_\(UUID().uuidString)_\((archivePath as NSString).lastPathComponent)")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        try archiveData.write(to: tempURL, options: .atomic)
+
+        try await fs.createDirectory(destPath, withIntermediateDirectories: true)
+        let reader = try LinuxArchiveReader(contentsOf: tempURL)
+        while let entry = try reader.next() {
+            let cleaned = entry.name.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !cleaned.isEmpty, cleaned != "." else { continue }
+            let components = cleaned.split(separator: "/").map(String.init)
+            guard !components.contains("..") else { continue }
+            let rel = components.joined(separator: "/")
+            let outPath = destPath == "/" ? "/\(rel)" : "\(destPath)/\(rel)"
+            if entry.name.hasSuffix("/") {
+                try await fs.createDirectory(outPath, withIntermediateDirectories: true)
+            } else {
+                let parentPath = (outPath as NSString).deletingLastPathComponent
+                if !parentPath.isEmpty && parentPath != "/" {
+                    try await fs.createDirectory(parentPath, withIntermediateDirectories: true)
+                }
+                let entryData = try reader.readToEnd()
+                try await fs.writeFile(outPath, contents: entryData, permissions: 0o644)
             }
         }
     }

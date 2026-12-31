@@ -279,7 +279,7 @@ final class AntigravityWorkspace: ObservableObject {
         return destRoot.path.replacingOccurrences(of: rootURL.path + "/", with: "")
     }
 
-    private static func stripArchiveExtension(_ name: String) -> String {
+    static func stripArchiveExtension(_ name: String) -> String {
         let lower = name.lowercased()
         for ext in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz", ".tbz2", ".zip", ".tar"] {
             if lower.hasSuffix(ext) {
@@ -340,7 +340,7 @@ final class AntigravityWorkspace: ObservableObject {
     }
 }
 
-enum AGWorkspaceCheckpointManager {
+nonisolated enum AGWorkspaceCheckpointManager {
     private static let excludedDirNames: Set<String> = [
         ".git", "node_modules", ".theos", ".build", "packages", "DerivedData", ".Trash"
     ]
