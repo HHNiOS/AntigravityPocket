@@ -6,7 +6,13 @@ import UIKit
 
 private enum IDEL10n {
     static var isVietnamese: Bool {
-        Locale.preferredLanguages.first?.lowercased().hasPrefix("vi") == true
+        let pref = UserDefaults.standard.string(forKey: "ag_app_language") ?? "auto"
+        switch pref {
+        case "vi": return true
+        case "en": return false
+        default:
+            return Locale.preferredLanguages.first?.lowercased().hasPrefix("vi") == true
+        }
     }
 
     static func t(_ en: String, _ vi: String) -> String {

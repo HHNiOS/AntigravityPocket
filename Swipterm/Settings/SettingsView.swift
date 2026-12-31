@@ -21,23 +21,35 @@ struct SettingsView: View {
     @AppStorage("ide_word_wrap") private var ideWordWrap = true
     @AppStorage("ide_auto_pair") private var ideAutoPair = true
 
+    private var isVietnamese: Bool {
+        switch appLanguage {
+        case "vi": return true
+        case "en": return false
+        default: return Locale.preferredLanguages.first?.lowercased().hasPrefix("vi") == true
+        }
+    }
+
+    private func t(_ en: String, _ vi: String) -> String {
+        isVietnamese ? vi : en
+    }
+
     var body: some View {
         WithPerceptionTracking {
             @Perception.Bindable var location = location
             NavigationStackCompat(path: $path) {
                 Form {
                     #if DEBUG || SIDELOAD
-                        Section("Engine") {
+                        Section(t("Engine", "Hệ thống")) {
                             JITRow()
                             caffeinateToggle
                         }
                     #elseif TESTFLIGHT
-                        Section("Engine") {
+                        Section(t("Engine", "Hệ thống")) {
                             caffeinateToggle
                         }
                     #else
                         if settings.isCaffeinateAvailable {
-                            Section("Engine") {
+                            Section(t("Engine", "Hệ thống")) {
                                 caffeinateToggle
                             }
                         }
@@ -56,35 +68,35 @@ struct SettingsView: View {
                         }
                     }
                     HostMountsSection(path: $path)
-                    Section("Statistics") {
-                        NavigationLink("Power Usage") {
+                    Section(t("Statistics", "Thống kê")) {
+                        NavigationLink(t("Power Usage", "Mức tiêu thụ pin")) {
                             PowerUsageView()
                         }
                     }
                     Section("Terminal") {
-                        NavigationLink("Ghostty Configuration") {
+                        NavigationLink(t("Ghostty Configuration", "Cấu hình Ghostty")) {
                             GhosttyConfigurationView(settings: settings)
                         }
                     }
 
-                    Section("AstraPocket — Giao diện & Trợ lý") {
-                        Picker("Ngôn ngữ / Language", selection: $appLanguage) {
-                            Text("Tự động (Auto)").tag("auto")
+                    Section(t("AstraPocket Appearance & Agent", "AstraPocket — Giao diện & Trợ lý")) {
+                        Picker(t("Language", "Ngôn ngữ"), selection: $appLanguage) {
+                            Text(t("Automatic (System)", "Tự động theo máy")).tag("auto")
                             Text("Tiếng Việt").tag("vi")
                             Text("English").tag("en")
                         }
 
-                        Picker("Màu nhấn / Accent", selection: $accentColorKey) {
-                            Text("Cyan").tag("cyan")
-                            Text("Green").tag("green")
-                            Text("Purple").tag("purple")
-                            Text("Orange").tag("orange")
-                            Text("White").tag("white")
+                        Picker(t("Accent Color", "Màu nhấn"), selection: $accentColorKey) {
+                            Text(t("Cyan", "Xanh cyan")).tag("cyan")
+                            Text(t("Green", "Xanh lá")).tag("green")
+                            Text(t("Purple", "Tím")).tag("purple")
+                            Text(t("Orange", "Cam")).tag("orange")
+                            Text(t("White", "Trắng")).tag("white")
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text("Cỡ chữ Chat AI")
+                                Text(t("Agent Chat Font Size", "Cỡ chữ Chat Trợ lý"))
                                 Spacer()
                                 Text("\(Int(chatFontSize)) pt")
                                     .font(.system(.caption, design: .monospaced))
@@ -93,13 +105,13 @@ struct SettingsView: View {
                             Slider(value: $chatFontSize, in: 12...20, step: 0.5)
                         }
 
-                        Toggle("Lọc log thừa của agy CLI", isOn: $filterAgyNoise)
+                        Toggle(t("Filter agy CLI noise logs", "Lọc log thừa của agy CLI"), isOn: $filterAgyNoise)
                     }
 
-                    Section("IDE & Code Editor") {
+                    Section(t("IDE & Code Editor", "IDE & Trình sửa code")) {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text("Cỡ chữ Code")
+                                Text(t("Code Font Size", "Cỡ chữ code"))
                                 Spacer()
                                 Text("\(Int(ideFontSize)) pt")
                                     .font(.system(.caption, design: .monospaced))
@@ -108,28 +120,28 @@ struct SettingsView: View {
                             Slider(value: $ideFontSize, in: 11...22, step: 1)
                         }
 
-                        Picker("Bảng màu Code", selection: $ideTheme) {
+                        Picker(t("Color Theme", "Bảng màu code"), selection: $ideTheme) {
                             Text("Astra Dark").tag("astra_dark")
                             Text("Midnight").tag("midnight")
                             Text("Monokai").tag("monokai")
                             Text("Nord").tag("nord")
                         }
 
-                        Toggle("Chia màu cú pháp", isOn: $ideSyntaxHighlight)
-                        Toggle("Hiện số dòng", isOn: $ideLineNumbers)
-                        Toggle("Tự xuống dòng", isOn: $ideWordWrap)
-                        Toggle("Tự đóng ngoặc & nháy", isOn: $ideAutoPair)
+                        Toggle(t("Syntax Highlighting", "Chia màu cú pháp"), isOn: $ideSyntaxHighlight)
+                        Toggle(t("Line Numbers", "Hiện số dòng"), isOn: $ideLineNumbers)
+                        Toggle(t("Word Wrap", "Tự xuống dòng"), isOn: $ideWordWrap)
+                        Toggle(t("Auto-Close Brackets & Quotes", "Tự đóng ngoặc & nháy"), isOn: $ideAutoPair)
                     }
                 }
-                .navigationTitle("Settings")
+                .navigationTitle(t("Settings", "Cài đặt"))
                 .navigationBarTitleDisplayMode(.inline)
                 .preferredColorScheme(.dark)
                 .modifier(ContainerDestinationModifier(path: $path, dismissSettings: dismiss))
                 .modifier(ContainerImporterModifier(isPresented: $isImportingContainer) { creation in
                     path.append(.creation(creation.id))
                 })
-                .alert("No Location Access", isPresented: $location.isPresentingDeniedAlert) {
-                    Button("Open Settings") {
+                .alert(t("No Location Access", "Chưa có quyền vị trí"), isPresented: $location.isPresentingDeniedAlert) {
+                    Button(t("Open Settings", "Mở Cài đặt")) {
                         UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
                     }
                     Button("OK", role: .cancel) {}
@@ -148,7 +160,7 @@ struct SettingsView: View {
 
     private var caffeinateToggle: some View {
         let isCaffeinateEnabled = settings.isCaffeinateEnabled
-        return Toggle("Keep Running in Background", isOn: Binding {
+        return Toggle(t("Keep Running in Background", "Duy trì chạy nền"), isOn: Binding {
             isCaffeinateEnabled
         } set: { isEnabled in
             location.setCaffeinateEnabled(isEnabled)
