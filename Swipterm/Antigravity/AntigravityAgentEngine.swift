@@ -142,6 +142,7 @@ final class AntigravityAgentEngine: ObservableObject {
     private var activeTask: Task<Void, Never>?
     private let sessionsFileURL: URL
     private let defaults = UserDefaults.standard
+    private let persistenceQueue = DispatchQueue(label: "com.swipterm.antigravity.persistence", qos: .utility)
 
     init() {
         let savedProvider = AGAIProvider(rawValue: UserDefaults.standard.string(forKey: "ag_selected_provider") ?? "") ?? .gemini
@@ -1064,6 +1065,7 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     private func persistCurrentSession() {
+        trimHistoryIfNeeded()
         guard let id = currentSessionID,
               let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
         sessions[idx].messages = messages
@@ -1075,6 +1077,26 @@ final class AntigravityAgentEngine: ObservableObject {
         }
         sessions.sort { $0.updatedAt > $1.updatedAt }
         saveSessionsToDisk()
+    }
+
+    private func trimHistoryIfNeeded() {
+        let maxEntries = 32
+        if historyContents.count > maxEntries {
+            historyContents = Array(historyContents.suffix(maxEntries))
+        }
+        // Strip heavy inlineData base64 image payloads from older turns so RAM/sessions.json stay lean.
+        let keepRawImagesFrom = max(0, historyContents.count - 2)
+        for i in 0..<keepRawImagesFrom {
+            guard var parts = historyContents[i]["parts"] as? [[String: Any]] else { continue }
+            var changed = false
+            for j in parts.indices where parts[j]["inlineData"] != nil {
+                parts[j] = ["text": "[image omitted from older history]"]
+                changed = true
+            }
+            if changed {
+                historyContents[i]["parts"] = parts
+            }
+        }
     }
 
     private func loadSessions() {
@@ -1100,8 +1122,12 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     private func saveSessionsToDisk() {
-        guard let data = try? JSONEncoder().encode(sessions) else { return }
-        try? data.write(to: sessionsFileURL, options: .atomic)
+        let snapshot = sessions
+        let url = sessionsFileURL
+        persistenceQueue.async {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     private static func deriveTitle(from prompt: String) -> String {
@@ -1514,14 +1540,41 @@ final class AntigravityAgentEngine: ObservableObject {
                 }
             }
             let reader = Task.detached {
-                var collected = Data()
+                let maxHeadBytes = 128 * 1024
+                let maxTailBytes = 384 * 1024
+                var headData = Data()
+                var tailData = Data()
+                var totalBytes = 0
+                var truncated = false
                 while let data = await terminal.read() {
-                    collected.append(data)
+                    totalBytes += data.count
+                    if !truncated {
+                        if headData.count + data.count <= maxHeadBytes {
+                            headData.append(data)
+                        } else {
+                            let remainingHead = max(0, maxHeadBytes - headData.count)
+                            if remainingHead > 0 {
+                                headData.append(data.prefix(remainingHead))
+                            }
+                            tailData.append(data.dropFirst(remainingHead))
+                            truncated = true
+                        }
+                    } else {
+                        tailData.append(data)
+                        if tailData.count > maxTailBytes {
+                            tailData.removeFirst(tailData.count - maxTailBytes)
+                        }
+                    }
                     if let onChunk, let chunk = String(data: data, encoding: .utf8), !chunk.isEmpty {
                         onChunk(chunk)
                     }
                 }
-                return String(data: collected, encoding: .utf8) ?? ""
+                if !truncated {
+                    return String(decoding: headData, as: UTF8.self)
+                }
+                let headText = String(decoding: headData, as: UTF8.self)
+                let tailText = String(decoding: tailData, as: UTF8.self)
+                return "\(headText)\n...[truncated \(totalBytes - maxHeadBytes - tailData.count) bytes]...\n\(tailText)"
             }
             let timeoutTask = Task {
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds) * 1_000_000_000)
@@ -1704,16 +1757,17 @@ final class AntigravityAgentEngine: ObservableObject {
         rm -f "$PROMPT_FILE" \(cleanupPaths)
         """
         let shouldFilter = UserDefaults.standard.object(forKey: "ag_filter_agy_noise") as? Bool ?? true
-        let streamBuffer = AGStreamAccumulator()
+        let streamBuffer = AGStreamAccumulator(filterNoise: shouldFilter)
+        let throttler = AGStreamUIThrottler(minIntervalNs: 150_000_000) { live in
+            onUpdate?(live)
+        }
         let raw = await runInUbuntu(cmd, system: system, timeoutSeconds: 600) { chunk in
-            guard let onUpdate else { return }
-            let snapshot = streamBuffer.append(chunk)
-            let live = Self.extractLiveAgyText(from: snapshot, filterNoise: shouldFilter)
-            guard !live.isEmpty else { return }
-            Task { @MainActor in
-                onUpdate(live)
+            guard onUpdate != nil else { return }
+            if let live = streamBuffer.appendAndExtract(chunk) {
+                throttler.schedule(live)
             }
         }
+        await throttler.flushAndStop()
         var cleaned = Self.stripANSI(raw).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         if let beginRange = cleaned.range(of: "__AGY_BEGIN__") {
             cleaned = String(cleaned[beginRange.upperBound...])
@@ -1745,15 +1799,120 @@ final class AntigravityAgentEngine: ObservableObject {
 
     private nonisolated final class AGStreamAccumulator: @unchecked Sendable {
         private let lock = NSLock()
+        private let filterNoise: Bool
         private var text = ""
+        private var lastEmitted = ""
+        private var lastExtractTime: UInt64 = 0
+        private let maxBufferChars = 192_000
 
-        func append(_ chunk: String) -> String {
+        init(filterNoise: Bool) {
+            self.filterNoise = filterNoise
+        }
+
+        func appendAndExtract(_ chunk: String) -> String? {
             lock.withLock {
                 text.append(chunk)
-                return text
+                if text.count > maxBufferChars {
+                    // Keep prefix before/around __AGY_BEGIN__ and recent tail to bound memory
+                    let keepTail = maxBufferChars - 4096
+                    text = String(text.prefix(4096)) + "\n...[streaming truncated]...\n" + String(text.suffix(keepTail))
+                }
+                let now = DispatchTime.now().uptimeNanoseconds
+                // Skip expensive regex extraction if called more often than every 120ms
+                if now - lastExtractTime < 120_000_000 {
+                    return nil
+                }
+                lastExtractTime = now
+                let live = AntigravityAgentEngine.extractLiveAgyText(from: text, filterNoise: filterNoise)
+                guard !live.isEmpty, live != lastEmitted else { return nil }
+                lastEmitted = live
+                return live
             }
         }
     }
+
+    private final class AGStreamUIThrottler: @unchecked Sendable {
+        private let lock = NSLock()
+        private let minIntervalNs: UInt64
+        private let handler: @MainActor (String) -> Void
+        private var pendingText: String?
+        private var flushTask: Task<Void, Never>?
+        private var lastDeliveredNs: UInt64 = 0
+        private var stopped = false
+
+        init(minIntervalNs: UInt64, handler: @escaping @MainActor (String) -> Void) {
+            self.minIntervalNs = minIntervalNs
+            self.handler = handler
+        }
+
+        func schedule(_ text: String) {
+            let shouldLaunch: Bool = lock.withLock {
+                guard !stopped else { return false }
+                pendingText = text
+                if flushTask != nil { return false }
+                return true
+            }
+            guard shouldLaunch else { return }
+            let task = Task { [weak self] in
+                guard let self else { return }
+                let now = DispatchTime.now().uptimeNanoseconds
+                let elapsed = now >= self.lastDeliveredNs ? (now - self.lastDeliveredNs) : self.minIntervalNs
+                if elapsed < self.minIntervalNs {
+                    try? await Task.sleep(nanoseconds: self.minIntervalNs - elapsed)
+                }
+                let next: String? = self.lock.withLock {
+                    self.flushTask = nil
+                    guard !self.stopped else { return nil }
+                    let value = self.pendingText
+                    self.pendingText = nil
+                    self.lastDeliveredNs = DispatchTime.now().uptimeNanoseconds
+                    return value
+                }
+                if let next {
+                    await self.handler(next)
+                }
+            }
+            lock.withLock {
+                if !stopped {
+                    flushTask = task
+                } else {
+                    task.cancel()
+                }
+            }
+        }
+
+        func flushAndStop() async {
+            let (task, leftover) = lock.withLock { () -> (Task<Void, Never>?, String?) in
+                stopped = true
+                let t = flushTask
+                flushTask = nil
+                let l = pendingText
+                pendingText = nil
+                return (t, l)
+            }
+            task?.cancel()
+            if let leftover {
+                await handler(leftover)
+            }
+        }
+    }
+
+    private nonisolated static let ansiRegex = try? NSRegularExpression(
+        pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]",
+        options: []
+    )
+
+    private nonisolated static let multiNewlineRegex = try? NSRegularExpression(
+        pattern: "\\n{3,}",
+        options: []
+    )
+
+    private nonisolated static let agyNoiseRegexes: [NSRegularExpression] = [
+        #"^root agent idle;\s*waiting for \d+ background task\(s\) to finish.*$"#,
+        #"^waiting for \d+ background task\(s\).*$"#,
+        #"^\[?background task\(s\) running.*$"#,
+        #"^resuming root agent.*$"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
     private nonisolated static func extractLiveAgyText(from raw: String, filterNoise: Bool) -> String {
         var s = stripANSI(raw)
@@ -1778,18 +1937,13 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     private nonisolated static func filterAgyNoiseLines(_ text: String) -> String {
-        let dropPatterns = [
-            #"^root agent idle;\s*waiting for \d+ background task\(s\) to finish.*$"#,
-            #"^waiting for \d+ background task\(s\).*$"#,
-            #"^\[?background task\(s\) running.*$"#,
-            #"^resuming root agent.*$"#,
-        ]
         let lines = text.components(separatedBy: "\n")
         let kept = lines.filter { line in
-            let t = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if t.isEmpty { return true }
-            for pat in dropPatterns {
-                if t.range(of: pat, options: .regularExpression) != nil {
+            let range = NSRange(t.startIndex..<t.endIndex, in: t)
+            for regex in agyNoiseRegexes {
+                if regex.firstMatch(in: t, options: [], range: range) != nil {
                     return false
                 }
             }
@@ -1799,11 +1953,9 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     private nonisolated static func stripANSI(_ text: String) -> String {
-        text.replacingOccurrences(
-            of: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]",
-            with: "",
-            options: .regularExpression
-        )
+        guard let regex = ansiRegex else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
     }
 
     // MARK: - PocketTheos Builder Script

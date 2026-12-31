@@ -434,6 +434,7 @@ private struct AGAgentView: View {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     ForEach(agent.messages) { msg in
                         AGMessageRow(message: msg)
+                            .equatable()
                             .id(msg.id)
                     }
                     if agent.isThinking {
@@ -1751,8 +1752,12 @@ private struct AGPocketTheosSheet: View {
 
 // MARK: - Message Row & Markdown Renderer
 
-private struct AGMessageRow: View {
+private struct AGMessageRow: View, Equatable {
     let message: AGChatMessage
+
+    static func == (lhs: AGMessageRow, rhs: AGMessageRow) -> Bool {
+        lhs.message == rhs.message
+    }
 
     var body: some View {
         if message.role == "user" {
@@ -1762,17 +1767,8 @@ private struct AGMessageRow: View {
                     if let imgs = message.attachedImages, !imgs.isEmpty {
                         HStack(spacing: 6) {
                             ForEach(Array(imgs.prefix(4).enumerated()), id: \.offset) { _, imgData in
-                                if let uiImg = UIImage(data: imgData) {
-                                    Image(uiImage: uiImg)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(
-                                            width: imgs.count == 1 ? 168 : 76,
-                                            height: imgs.count == 1 ? 168 : 76
-                                        )
-                                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.12), lineWidth: 1))
-                                }
+                                let side: CGFloat = imgs.count == 1 ? 168 : 76
+                                AGAttachedImageThumbnail(data: imgData, side: side)
                             }
                         }
                     }
@@ -1938,12 +1934,20 @@ private struct AGRichTextBlock: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(normalizedLines.enumerated()), id: \.offset) { _, rawLine in
-                lineView(rawLine)
+        if text.count > 16_000 {
+            Text(text)
+                .font(.system(size: CGFloat(chatFontSize)))
+                .lineSpacing(3)
+                .foregroundColor(Color(white: 0.92))
+                .textSelection(.enabled)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(normalizedLines.enumerated()), id: \.offset) { _, rawLine in
+                    lineView(rawLine)
+                }
             }
+            .textSelection(.enabled)
         }
-        .textSelection(.enabled)
     }
 
     @ViewBuilder
@@ -2003,6 +2007,36 @@ private struct AGRichTextBlock: View {
             return Text(attr)
         }
         return Text(input)
+    }
+}
+
+private struct AGAttachedImageThumbnail: View {
+    let data: Data
+    let side: CGFloat
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.white.opacity(0.06))
+            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.12), lineWidth: 1))
+        .task(id: data) {
+            let decoded = await Task.detached(priority: .utility) {
+                UIImage(data: data)
+            }.value
+            if !Task.isCancelled {
+                image = decoded
+            }
+        }
     }
 }
 

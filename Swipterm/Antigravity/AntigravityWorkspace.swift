@@ -181,6 +181,16 @@ final class AntigravityWorkspace: ObservableObject {
 
     func readFile(_ relativePath: String) throws -> String {
         let target = try resolveSafeURL(relativePath)
+        let maxReadBytes = 1_048_576
+        if let attrs = try? fm.attributesOfItem(atPath: target.path),
+           let fileSize = (attrs[.size] as? NSNumber)?.intValue,
+           fileSize > maxReadBytes {
+            let handle = try FileHandle(forReadingFrom: target)
+            defer { try? handle.close() }
+            let prefixData = handle.readData(ofLength: 524_288)
+            let text = String(decoding: prefixData, as: UTF8.self)
+            return "\(text)\n\n...[truncated: file is \(fileSize) bytes, showing first 512 KB]"
+        }
         return try String(contentsOf: target, encoding: .utf8)
     }
 
@@ -282,12 +292,19 @@ final class AntigravityWorkspace: ObservableObject {
 
     func searchFiles(query: String) -> [String] {
         guard !query.isEmpty,
-              let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+              let enumerator = fm.enumerator(
+                  at: rootURL,
+                  includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
             return []
         }
+        let maxSearchFileBytes = 1_048_576
         var matches: [String] = []
         for case let fileURL as URL in enumerator {
-            guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+            let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard vals?.isRegularFile == true,
+                  (vals?.fileSize ?? 0) <= maxSearchFileBytes,
                   let text = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
             let rel = fileURL.path.replacingOccurrences(of: rootURL.path + "/", with: "")
             for (idx, line) in text.components(separatedBy: "\n").enumerated() {
