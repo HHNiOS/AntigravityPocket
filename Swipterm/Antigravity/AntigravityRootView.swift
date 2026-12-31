@@ -461,9 +461,19 @@ private struct AGAgentView: View {
                         AGMessageRow(
                             message: msg,
                             isBusy: agent.isThinking,
+                            canRevert: agent.checkpointIDForMessage(msg.id) != nil,
                             onEdit: {
                                 editMessageDraft = msg.text
                                 editingMessage = msg
+                            },
+                            onDeleteAndRevert: {
+                                Task {
+                                    await agent.deleteMessageAndRevert(
+                                        msg.id,
+                                        workspace: workspace,
+                                        system: system
+                                    )
+                                }
                             },
                             onDelete: {
                                 agent.deleteMessage(msg.id)
@@ -1811,11 +1821,13 @@ private struct AGPocketTheosSheet: View {
 private struct AGMessageRow: View, Equatable {
     let message: AGChatMessage
     let isBusy: Bool
+    let canRevert: Bool
     let onEdit: () -> Void
+    let onDeleteAndRevert: () -> Void
     let onDelete: () -> Void
 
     static func == (lhs: AGMessageRow, rhs: AGMessageRow) -> Bool {
-        lhs.message == rhs.message && lhs.isBusy == rhs.isBusy
+        lhs.message == rhs.message && lhs.isBusy == rhs.isBusy && lhs.canRevert == rhs.canRevert
     }
 
     var body: some View {
@@ -1865,12 +1877,27 @@ private struct AGMessageRow: View, Equatable {
                                 Label(AGL10n.t("Edit", "Sửa"), systemImage: "pencil")
                             }
                             .disabled(isBusy)
-                            Button(role: .destructive) {
-                                onDelete()
-                            } label: {
-                                Label(AGL10n.t("Delete", "Xoá"), systemImage: "trash")
+                            if canRevert {
+                                Button(role: .destructive) {
+                                    onDeleteAndRevert()
+                                } label: {
+                                    Label(AGL10n.t("Delete & Revert Code", "Xoá & Hoàn tác code"), systemImage: "arrow.uturn.backward.circle")
+                                }
+                                .disabled(isBusy)
+                                Button(role: .destructive) {
+                                    onDelete()
+                                } label: {
+                                    Label(AGL10n.t("Delete Message Only", "Chỉ xoá tin nhắn"), systemImage: "trash")
+                                }
+                                .disabled(isBusy)
+                            } else {
+                                Button(role: .destructive) {
+                                    onDelete()
+                                } label: {
+                                    Label(AGL10n.t("Delete", "Xoá"), systemImage: "trash")
+                                }
+                                .disabled(isBusy)
                             }
-                            .disabled(isBusy)
                         }
                 }
             }
@@ -1911,12 +1938,27 @@ private struct AGMessageRow: View, Equatable {
                     Label(AGL10n.t("Edit", "Sửa"), systemImage: "pencil")
                 }
                 .disabled(isBusy)
-                Button(role: .destructive) {
-                    onDelete()
-                } label: {
-                    Label(AGL10n.t("Delete", "Xoá"), systemImage: "trash")
+                if canRevert {
+                    Button(role: .destructive) {
+                        onDeleteAndRevert()
+                    } label: {
+                        Label(AGL10n.t("Delete & Revert Code", "Xoá & Hoàn tác code"), systemImage: "arrow.uturn.backward.circle")
+                    }
+                    .disabled(isBusy)
+                    Button(role: .destructive) {
+                        onDelete()
+                    } label: {
+                        Label(AGL10n.t("Delete Message Only", "Chỉ xoá tin nhắn"), systemImage: "trash")
+                    }
+                    .disabled(isBusy)
+                } else {
+                    Button(role: .destructive) {
+                        onDelete()
+                    } label: {
+                        Label(AGL10n.t("Delete", "Xoá"), systemImage: "trash")
+                    }
+                    .disabled(isBusy)
                 }
-                .disabled(isBusy)
             }
         }
     }
@@ -1944,7 +1986,9 @@ private struct AGEditMessageSheet: View {
                         onSaveAndResend()
                     } label: {
                         Label(
-                            AGL10n.t("Save & Resend", "Lưu & Gửi lại"),
+                            message.checkpointID != nil
+                                ? AGL10n.t("Save, Revert Code & Resend", "Lưu, Hoàn tác code & Gửi lại")
+                                : AGL10n.t("Save & Resend", "Lưu & Gửi lại"),
                             systemImage: "arrow.clockwise.circle.fill"
                         )
                         .font(.system(size: 15, weight: .semibold))

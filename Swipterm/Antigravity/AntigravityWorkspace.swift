@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import Security
 import SwiptermKit
@@ -336,5 +337,160 @@ final class AntigravityWorkspace: ObservableObject {
             loaded.append(AGSkill(id: name, name: name, description: desc, body: raw))
         }
         skills = loaded.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+}
+
+enum AGWorkspaceCheckpointManager {
+    private static let excludedDirNames: Set<String> = [
+        ".git", "node_modules", ".theos", ".build", "packages", "DerivedData", ".Trash"
+    ]
+    private static let maxTrackedFileBytes = 5 * 1024 * 1024
+
+    private struct Manifest: Codable {
+        let files: [String: String]
+    }
+
+    private static var baseURL: URL {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return appSupport.appendingPathComponent("AntigravityCheckpoints", isDirectory: true)
+    }
+
+    private static var blobsURL: URL {
+        baseURL.appendingPathComponent("blobs", isDirectory: true)
+    }
+
+    private static var manifestsURL: URL {
+        baseURL.appendingPathComponent("manifests", isDirectory: true)
+    }
+
+    private static func manifestFileURL(for id: UUID) -> URL {
+        manifestsURL.appendingPathComponent("\(id.uuidString).json")
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func collectTrackedFiles(under rootURL: URL) -> [(relativePath: String, url: URL)] {
+        let fm = FileManager.default
+        let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
+        guard let enumerator = fm.enumerator(
+            at: resolvedRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey],
+            options: []
+        ) else {
+            return []
+        }
+        var result: [(String, URL)] = []
+        for case let itemURL as URL in enumerator {
+            let vals = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey])
+            if vals?.isDirectory == true {
+                if excludedDirNames.contains(itemURL.lastPathComponent) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard vals?.isRegularFile == true else { continue }
+            let size = vals?.fileSize ?? 0
+            guard size <= maxTrackedFileBytes else { continue }
+            let resolvedItem = itemURL.resolvingSymlinksInPath().standardizedFileURL
+            guard resolvedItem.path.hasPrefix(rootPrefix) else { continue }
+            let rel = String(resolvedItem.path.dropFirst(rootPrefix.count))
+            guard !rel.isEmpty else { continue }
+            result.append((rel, resolvedItem))
+        }
+        return result
+    }
+
+    static func captureWorkspace(rootURL: URL, checkpointID: UUID) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: blobsURL, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: manifestsURL, withIntermediateDirectories: true)
+
+        var filesMap: [String: String] = [:]
+        for (rel, fileURL) in collectTrackedFiles(under: rootURL) {
+            guard let data = try? Data(contentsOf: fileURL) else { continue }
+            let hash = sha256Hex(data)
+            let blobURL = blobsURL.appendingPathComponent(hash)
+            if !fm.fileExists(atPath: blobURL.path) {
+                try? data.write(to: blobURL, options: .atomic)
+            }
+            filesMap[rel] = hash
+        }
+
+        if let encoded = try? JSONEncoder().encode(Manifest(files: filesMap)) {
+            try? encoded.write(to: manifestFileURL(for: checkpointID), options: .atomic)
+        }
+    }
+
+    @discardableResult
+    static func restoreWorkspace(rootURL: URL, checkpointID: UUID) -> Bool {
+        let fm = FileManager.default
+        let manifestURL = manifestFileURL(for: checkpointID)
+        guard let manifestData = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder().decode(Manifest.self, from: manifestData) else {
+            return false
+        }
+
+        let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let currentFiles = collectTrackedFiles(under: resolvedRoot)
+        for (rel, fileURL) in currentFiles where manifest.files[rel] == nil {
+            try? fm.removeItem(at: fileURL)
+            var parent = fileURL.deletingLastPathComponent()
+            while parent.path != resolvedRoot.path && parent.path.hasPrefix(resolvedRoot.path + "/") {
+                let contents = (try? fm.contentsOfDirectory(atPath: parent.path)) ?? []
+                if contents.isEmpty {
+                    try? fm.removeItem(at: parent)
+                    parent = parent.deletingLastPathComponent()
+                } else {
+                    break
+                }
+            }
+        }
+
+        for (rel, expectedHash) in manifest.files {
+            let targetURL = resolvedRoot.appendingPathComponent(rel).standardizedFileURL
+            guard targetURL.path.hasPrefix(resolvedRoot.path + "/") else { continue }
+            if let existingData = try? Data(contentsOf: targetURL),
+               sha256Hex(existingData) == expectedHash {
+                continue
+            }
+            let blobURL = blobsURL.appendingPathComponent(expectedHash)
+            guard let blobData = try? Data(contentsOf: blobURL) else { continue }
+            try? fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? blobData.write(to: targetURL, options: .atomic)
+        }
+        return true
+    }
+
+    static func deleteCheckpoints(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let fm = FileManager.default
+        for id in ids {
+            try? fm.removeItem(at: manifestFileURL(for: id))
+        }
+        pruneUnreferencedBlobs()
+    }
+
+    private static func pruneUnreferencedBlobs() {
+        let fm = FileManager.default
+        guard let manifestFiles = try? fm.contentsOfDirectory(at: manifestsURL, includingPropertiesForKeys: nil) else {
+            return
+        }
+        var referenced = Set<String>()
+        for url in manifestFiles where url.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { continue }
+            referenced.formUnion(manifest.files.values)
+        }
+        guard let blobFiles = try? fm.contentsOfDirectory(at: blobsURL, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for blobURL in blobFiles where !referenced.contains(blobURL.lastPathComponent) {
+            try? fm.removeItem(at: blobURL)
+        }
     }
 }

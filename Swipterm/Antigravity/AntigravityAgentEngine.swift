@@ -87,6 +87,7 @@ struct AGChatMessage: Identifiable, Codable, Equatable {
     var tools: [String]
     var attachedFiles: [String]
     var attachedImages: [Data]?
+    var checkpointID: UUID?
     var timestamp: Date
 
     init(
@@ -96,6 +97,7 @@ struct AGChatMessage: Identifiable, Codable, Equatable {
         tools: [String] = [],
         attachedFiles: [String] = [],
         attachedImages: [Data]? = nil,
+        checkpointID: UUID? = nil,
         timestamp: Date = Date()
     ) {
         self.id = id
@@ -104,6 +106,7 @@ struct AGChatMessage: Identifiable, Codable, Equatable {
         self.tools = tools
         self.attachedFiles = attachedFiles
         self.attachedImages = attachedImages
+        self.checkpointID = checkpointID
         self.timestamp = timestamp
     }
 }
@@ -1020,6 +1023,14 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     func deleteSession(_ id: UUID) {
+        if let deleted = sessions.first(where: { $0.id == id }) {
+            let cpIDs = deleted.messages.compactMap(\.checkpointID)
+            if !cpIDs.isEmpty {
+                Task.detached(priority: .utility) {
+                    AGWorkspaceCheckpointManager.deleteCheckpoints(cpIDs)
+                }
+            }
+        }
         sessions.removeAll { $0.id == id }
         if currentSessionID == id {
             if let next = sessions.first {
@@ -1060,7 +1071,63 @@ final class AntigravityAgentEngine: ObservableObject {
 
     func deleteMessage(_ id: UUID) {
         guard !isThinking else { return }
+        let removedCPs = messages.filter { $0.id == id }.compactMap(\.checkpointID)
         messages.removeAll { $0.id == id }
+        if !removedCPs.isEmpty {
+            Task.detached(priority: .utility) {
+                AGWorkspaceCheckpointManager.deleteCheckpoints(removedCPs)
+            }
+        }
+        rebuildHistoryFromMessages()
+        persistCurrentSession()
+    }
+
+    func checkpointIDForMessage(_ id: UUID) -> UUID? {
+        guard let idx = messages.firstIndex(where: { $0.id == id }) else { return nil }
+        if let cp = messages[idx].checkpointID {
+            return cp
+        }
+        if messages[idx].role == "assistant" {
+            for j in stride(from: idx - 1, through: 0, by: -1) {
+                if messages[j].role == "user" {
+                    return messages[j].checkpointID
+                }
+            }
+        }
+        return nil
+    }
+
+    func deleteMessageAndRevert(
+        _ id: UUID,
+        workspace: AntigravityWorkspace,
+        system: LinuxSystem
+    ) async {
+        guard !isThinking,
+              let idx = messages.firstIndex(where: { $0.id == id }) else { return }
+
+        var cutIndex = idx
+        var targetCheckpointID = messages[idx].checkpointID
+        if targetCheckpointID == nil && messages[idx].role == "assistant" {
+            for j in stride(from: idx - 1, through: 0, by: -1) {
+                if messages[j].role == "user" {
+                    if let cp = messages[j].checkpointID {
+                        targetCheckpointID = cp
+                        cutIndex = j
+                    }
+                    break
+                }
+            }
+        }
+
+        if let cpID = targetCheckpointID {
+            await revertToCheckpoint(cpID, workspace: workspace, system: system)
+            let obsoleteCPs = messages[cutIndex...].compactMap(\.checkpointID)
+            messages.removeSubrange(cutIndex...)
+            await cleanupCheckpoints(obsoleteCPs, system: system)
+        } else {
+            messages.remove(at: idx)
+        }
+
         rebuildHistoryFromMessages()
         persistCurrentSession()
     }
@@ -1087,7 +1154,12 @@ final class AntigravityAgentEngine: ObservableObject {
               let idx = messages.firstIndex(where: { $0.id == id }) else { return }
         let files = messages[idx].attachedFiles
         let images = messages[idx].attachedImages ?? []
+        if let cpID = messages[idx].checkpointID {
+            await revertToCheckpoint(cpID, workspace: workspace, system: system)
+        }
+        let obsoleteCPs = messages[idx...].compactMap(\.checkpointID)
         messages.removeSubrange(idx...)
+        await cleanupCheckpoints(obsoleteCPs, system: system)
         rebuildHistoryFromMessages()
         persistCurrentSession()
         await send(
@@ -1097,6 +1169,76 @@ final class AntigravityAgentEngine: ObservableObject {
             workspace: workspace,
             system: system
         )
+    }
+
+    private func revertToCheckpoint(
+        _ checkpointID: UUID,
+        workspace: AntigravityWorkspace,
+        system: LinuxSystem
+    ) async {
+        let rootURL = workspace.rootURL
+        let restored = await Task.detached(priority: .userInitiated) {
+            AGWorkspaceCheckpointManager.restoreWorkspace(rootURL: rootURL, checkpointID: checkpointID)
+        }.value
+        if restored {
+            workspace.refresh()
+        }
+        if system.state == .running {
+            await restoreUbuntuCheckpoint(checkpointID, system: system)
+        }
+    }
+
+    private func cleanupCheckpoints(_ ids: [UUID], system: LinuxSystem) async {
+        guard !ids.isEmpty else { return }
+        await Task.detached(priority: .utility) {
+            AGWorkspaceCheckpointManager.deleteCheckpoints(ids)
+        }.value
+        if system.state == .running {
+            let paths = ids.map { Self.shellQuote("/var/tmp/ag_checkpoints/\($0.uuidString)") }.joined(separator: " ")
+            _ = await runInUbuntu("rm -rf \(paths)", system: system, timeoutSeconds: 15)
+        }
+    }
+
+    private static let ubuntuCheckpointFindFilter = """
+    \\( -path './.antigravity' -o -path './.local' -o -path './.cache' -o -path './.npm' -o -path './.config' -o -path './.opencode' -o -path './.ssh' -o -path './.gnupg' -o -path './theos' -o -path '*/.git' -o -path '*/node_modules' -o -path '*/.theos' -o -path '*/.build' -o -path '*/packages' \\) -prune -o -type f -size -5120k ! -name '*.deb' ! -name '*.ipa' ! -name '*.zip' ! -name '*.tar*' -print
+    """
+
+    private func captureUbuntuCheckpoint(_ checkpointID: UUID, system: LinuxSystem) async {
+        let cpDir = "/var/tmp/ag_checkpoints/\(checkpointID.uuidString)"
+        let script = """
+        CP_DIR=\(Self.shellQuote(cpDir))
+        mkdir -p "$CP_DIR"
+        cd "$HOME" || exit 0
+        find . \(Self.ubuntuCheckpointFindFilter) > "$CP_DIR/files.txt" 2>/dev/null || true
+        if [ -s "$CP_DIR/files.txt" ]; then
+            tar -cf "$CP_DIR/snapshot.tar" -T "$CP_DIR/files.txt" 2>/dev/null || true
+        fi
+        """
+        _ = await runInUbuntu(script, system: system, timeoutSeconds: 30)
+    }
+
+    private func restoreUbuntuCheckpoint(_ checkpointID: UUID, system: LinuxSystem) async {
+        let cpDir = "/var/tmp/ag_checkpoints/\(checkpointID.uuidString)"
+        let script = """
+        CP_DIR=\(Self.shellQuote(cpDir))
+        [ -d "$CP_DIR" ] || exit 0
+        cd "$HOME" || exit 0
+        find . \(Self.ubuntuCheckpointFindFilter) > "$CP_DIR/current.txt" 2>/dev/null || true
+        if [ -s "$CP_DIR/files.txt" ]; then
+            grep -Fxvf "$CP_DIR/files.txt" "$CP_DIR/current.txt" | while IFS= read -r f; do
+                rm -f "$f"
+            done
+        else
+            while IFS= read -r f; do
+                rm -f "$f"
+            done < "$CP_DIR/current.txt"
+        fi
+        if [ -s "$CP_DIR/snapshot.tar" ]; then
+            tar -xf "$CP_DIR/snapshot.tar" -C "$HOME" 2>/dev/null || true
+        fi
+        rm -f "$CP_DIR/current.txt"
+        """
+        _ = await runInUbuntu(script, system: system, timeoutSeconds: 30)
     }
 
     private func rebuildHistoryFromMessages() {
@@ -1280,13 +1422,23 @@ final class AntigravityAgentEngine: ObservableObject {
         let displayPrompt = clean.isEmpty ? (attachedImages.isEmpty ? "Analyze attached files." : "Analyze attached image(s).") : clean
         ensureActiveSession(firstPrompt: displayPrompt)
 
+        let checkpointID = UUID()
+        let rootURL = workspace.rootURL
+        await Task.detached(priority: .userInitiated) {
+            AGWorkspaceCheckpointManager.captureWorkspace(rootURL: rootURL, checkpointID: checkpointID)
+        }.value
+        if system.state == .running {
+            await captureUbuntuCheckpoint(checkpointID, system: system)
+        }
+
         let priorMessages = messages
         messages.append(AGChatMessage(
             role: "user",
             text: displayPrompt,
             tools: [],
             attachedFiles: attachedFiles,
-            attachedImages: attachedImages.isEmpty ? nil : attachedImages
+            attachedImages: attachedImages.isEmpty ? nil : attachedImages,
+            checkpointID: checkpointID
         ))
 
         let savedHistoryCount = historyContents.count
