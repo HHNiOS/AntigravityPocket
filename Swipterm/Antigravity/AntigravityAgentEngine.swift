@@ -1831,7 +1831,7 @@ final class AntigravityAgentEngine: ObservableObject {
         }
     }
 
-    private final class AGStreamUIThrottler: @unchecked Sendable {
+    private nonisolated final class AGStreamUIThrottler: @unchecked Sendable {
         private let lock = NSLock()
         private let minIntervalNs: UInt64
         private let handler: @MainActor (String) -> Void
