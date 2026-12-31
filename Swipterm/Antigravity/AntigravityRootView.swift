@@ -377,6 +377,8 @@ private struct AGAgentView: View {
             .sheet(isPresented: $showWorkspacePicker) {
                 AGWorkspacePickerSheet(
                     workspace: workspace,
+                    system: system,
+                    agent: agent,
                     selectedPaths: $pendingAttachments,
                     isPresented: $showWorkspacePicker
                 )
@@ -2139,86 +2141,200 @@ private struct AGSessionListSheet: View {
 
 private struct AGWorkspacePickerSheet: View {
     @ObservedObject var workspace: AntigravityWorkspace
+    let system: LinuxSystem
+    @ObservedObject var agent: AntigravityAgentEngine
     @Binding var selectedPaths: [String]
     @Binding var isPresented: Bool
 
+    @State private var pickerMode: AGFileMode = .ubuntu
+    @State private var ubuntuPath: String = ""
+    @State private var ubuntuEntries: [AGWorkspaceFile] = []
+    @State private var isLoadingUbuntu = false
     @State private var query = ""
     @State private var showImporter = false
     @State private var statusMessage: String?
 
-    private var filteredFiles: [AGWorkspaceFile] {
+    private var filteredWorkspaceFiles: [AGWorkspaceFile] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty { return workspace.allFiles }
         return workspace.allFiles.filter { $0.relativePath.localizedCaseInsensitiveContains(q) }
     }
 
+    private var filteredUbuntuEntries: [AGWorkspaceFile] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty { return ubuntuEntries }
+        return ubuntuEntries.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
     var body: some View {
         NavigationStackCompat {
-            List {
-                Section {
-                    Button {
-                        showImporter = true
-                    } label: {
-                        Label("Import External File into Workspace", systemImage: "square.and.arrow.down")
-                            .foregroundColor(.white)
+            VStack(spacing: 0) {
+                Picker("Location", selection: $pickerMode) {
+                    ForEach(AGFileMode.allCases, id: \.self) { m in
+                        Text(m.rawValue).tag(m)
                     }
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color(red: 0.03, green: 0.03, blue: 0.04))
 
-                if let msg = statusMessage {
-                    Section {
-                        Text(msg)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                List {
+                    if let msg = statusMessage {
+                        Section {
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
-                }
 
-                Section("Documents/Workspace (\(filteredFiles.count))") {
-                    if filteredFiles.isEmpty {
-                        Text("No matching files in Workspace.")
-                            .foregroundColor(.secondary)
-                    } else {
-                        ForEach(filteredFiles) { file in
-                            let isSelected = selectedPaths.contains(file.relativePath)
-                            Button {
-                                if isSelected {
-                                    selectedPaths.removeAll { $0 == file.relativePath }
-                                } else {
-                                    selectedPaths.append(file.relativePath)
-                                }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundColor(isSelected ? .white : .secondary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(file.name)
-                                            .font(.system(size: 14, design: .monospaced))
-                                            .foregroundColor(.white)
-                                        Text(file.relativePath)
-                                            .font(.caption2)
-                                            .foregroundColor(.secondary)
+                    if pickerMode == .ubuntu {
+                        Section {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach([("~", ""), ("/", "/"), ("/root", "/root"), ("/tmp", "/tmp")], id: \.0) { label, target in
+                                        Button(label) {
+                                            loadUbuntuDir(target)
+                                        }
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.cyan)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.cyan.opacity(0.12))
+                                        .cornerRadius(7)
                                     }
-                                    Spacer()
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Section(ubuntuPath.isEmpty ? "Ubuntu (~)" : ubuntuPath) {
+                            if !ubuntuPath.isEmpty && ubuntuPath != "/" {
+                                Button(".. (\(ubuntuPath))") {
+                                    let parent = (ubuntuPath as NSString).deletingLastPathComponent
+                                    loadUbuntuDir(parent.isEmpty ? "/" : parent)
+                                }
+                                .font(.system(size: 13.5, design: .monospaced))
+                                .foregroundColor(Color(white: 0.78))
+                            }
+
+                            if isLoadingUbuntu {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                    Text(AGL10n.t("Loading Ubuntu directory...", "Đang tải thư mục Ubuntu..."))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            } else if filteredUbuntuEntries.isEmpty {
+                                Text(AGL10n.t("No matching items.", "Không có mục phù hợp."))
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(filteredUbuntuEntries) { entry in
+                                    let isSelected = selectedPaths.contains(entry.relativePath)
+                                    Button {
+                                        if entry.isDirectory {
+                                            loadUbuntuDir(entry.relativePath)
+                                        } else if isSelected {
+                                            selectedPaths.removeAll { $0 == entry.relativePath }
+                                        } else {
+                                            selectedPaths.append(entry.relativePath)
+                                        }
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: entry.isDirectory ? "folder.fill" : (isSelected ? "checkmark.circle.fill" : "circle"))
+                                                .foregroundColor(entry.isDirectory ? .cyan : (isSelected ? .green : .secondary))
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(entry.name)
+                                                    .font(.system(size: 14, design: .monospaced))
+                                                    .foregroundColor(.white)
+                                                if !entry.isDirectory {
+                                                    Text(entry.relativePath)
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            Spacer()
+                                            if entry.isDirectory {
+                                                Image(systemName: "chevron.right")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Section {
+                            Button {
+                                showImporter = true
+                            } label: {
+                                Label(AGL10n.t("Import External File into Workspace", "Nhập tệp từ iPhone vào Workspace"), systemImage: "square.and.arrow.down")
+                                    .foregroundColor(.white)
+                            }
+                        }
+
+                        Section("Documents/Workspace (\(filteredWorkspaceFiles.count))") {
+                            if filteredWorkspaceFiles.isEmpty {
+                                Text(AGL10n.t("No matching files in Workspace.", "Không có tệp phù hợp trong Workspace."))
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(filteredWorkspaceFiles) { file in
+                                    let isSelected = selectedPaths.contains(file.relativePath)
+                                    Button {
+                                        if isSelected {
+                                            selectedPaths.removeAll { $0 == file.relativePath }
+                                        } else {
+                                            selectedPaths.append(file.relativePath)
+                                        }
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                                .foregroundColor(isSelected ? .green : .secondary)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(file.name)
+                                                    .font(.system(size: 14, design: .monospaced))
+                                                    .foregroundColor(.white)
+                                                Text(file.relativePath)
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                            }
+                                            Spacer()
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            .searchable(text: $query, prompt: AGL10n.t("Filter workspace files", "Tìm tệp trong Workspace"))
+            .searchable(text: $query, prompt: AGL10n.t("Search files...", "Tìm tệp..."))
             .navigationTitle(AGL10n.t("Attach Files", "Đính kèm tệp"))
             .navigationBarTitleDisplayMode(.inline)
+            .preferredColorScheme(.dark)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(AGL10n.t("Done", "Xong")) { isPresented = false }
                 }
             }
-            .fileImporter(
-                isPresented: $showImporter,
-                allowedContentTypes: [.item, .data, .archive, .zip],
-                allowsMultipleSelection: true
-            ) { result in
-                switch result {
-                case let .success(urls):
+            .onAppear {
+                if pickerMode == .ubuntu && ubuntuEntries.isEmpty {
+                    loadUbuntuDir(ubuntuPath)
+                }
+            }
+            .onChangeCompat(of: pickerMode) { newMode in
+                if newMode == .ubuntu && ubuntuEntries.isEmpty {
+                    loadUbuntuDir(ubuntuPath)
+                } else if newMode == .workspace {
+                    workspace.refresh()
+                }
+            }
+            .sheet(isPresented: $showImporter) {
+                AGImportDocumentPickerSheet(
+                    allowedContentTypes: [.item, .data, .archive, .zip],
+                    allowsMultipleSelection: true
+                ) { urls in
                     var importedCount = 0
                     for url in urls {
                         if let rel = try? workspace.importExternalURL(url, into: "") {
@@ -2228,10 +2344,61 @@ private struct AGWorkspacePickerSheet: View {
                             importedCount += 1
                         }
                     }
-                    statusMessage = "Imported & attached \(importedCount) file(s)."
-                case let .failure(err):
-                    statusMessage = err.localizedDescription
+                    statusMessage = AGL10n.t("Imported & attached \(importedCount) file(s).", "Đã nhập và đính kèm \(importedCount) tệp.")
                 }
+            }
+        }
+    }
+
+    private func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func loadUbuntuDir(_ targetPath: String) {
+        guard !isLoadingUbuntu else { return }
+        isLoadingUbuntu = true
+        Task {
+            defer { isLoadingUbuntu = false }
+            let targetExpr = targetPath.isEmpty ? "\"$HOME\"" : shellQuote(targetPath)
+            let cmd = """
+            echo "__LS_BEGIN__"
+            RESOLVED=$(cd \(targetExpr) 2>/dev/null && pwd)
+            echo "PWD:$RESOLVED"
+            if [ -n "$RESOLVED" ]; then
+                find "$RESOLVED" -maxdepth 1 -mindepth 1 -printf '%y\\t%s\\t%f\\n' 2>/dev/null
+            fi
+            echo "__LS_END__"
+            """
+            let raw = await agent.runUbuntuShell(cmd, system: system, timeoutSeconds: 20)
+            var block = raw.replacingOccurrences(of: "\r", with: "")
+            if let b = block.range(of: "__LS_BEGIN__") {
+                block = String(block[b.upperBound...])
+            }
+            if let e = block.range(of: "__LS_END__") {
+                block = String(block[..<e.lowerBound])
+            }
+            var resolvedDir = targetPath
+            var parsed: [AGWorkspaceFile] = []
+            for line in block.components(separatedBy: "\n") {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("PWD:") {
+                    let dir = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !dir.isEmpty { resolvedDir = dir }
+                    continue
+                }
+                let cols = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+                guard cols.count == 3 else { continue }
+                let kind = cols[0].trimmingCharacters(in: .whitespaces)
+                let size = Int64(cols[1].trimmingCharacters(in: .whitespaces)) ?? 0
+                let name = cols[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let fullPath = resolvedDir == "/" ? "/\(name)" : "\(resolvedDir)/\(name)"
+                parsed.append(AGWorkspaceFile(id: fullPath, name: name, relativePath: fullPath, isDirectory: kind == "d", size: size))
+            }
+            ubuntuPath = resolvedDir
+            ubuntuEntries = parsed.sorted { lhs, rhs in
+                if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             }
         }
     }
@@ -2242,6 +2409,14 @@ private struct AGWorkspacePickerSheet: View {
 private enum AGFileMode: String, CaseIterable {
     case ubuntu = "Ubuntu"
     case workspace = "Workspace"
+}
+
+private struct AGFileClipboardItem: Equatable {
+    let path: String
+    let name: String
+    let source: AGFileMode
+    let isCut: Bool
+    let isDirectory: Bool
 }
 
 private struct AGFilesView: View {
@@ -2262,6 +2437,9 @@ private struct AGFilesView: View {
     @State private var newFileName = ""
     @State private var showNewFolderAlert = false
     @State private var newFolderName = ""
+    @State private var renamingItem: AGWorkspaceFile?
+    @State private var renameDraft = ""
+    @State private var clipboardItem: AGFileClipboardItem?
     @State private var showImporter = false
     @State private var alertMessage: String?
 
@@ -2281,6 +2459,38 @@ private struct AGFilesView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .background(Color(red: 0.03, green: 0.03, blue: 0.04))
+
+                if let clip = clipboardItem {
+                    HStack(spacing: 10) {
+                        Image(systemName: clip.isCut ? "scissors" : "doc.on.doc")
+                            .font(.caption)
+                            .foregroundColor(.cyan)
+                        Text("\(clip.isCut ? AGL10n.t("Cut", "Cắt") : AGL10n.t("Copied", "Đã sao chép")): \(clip.name)")
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Spacer()
+                        Button(AGL10n.t("Paste Here", "Dán vào đây")) {
+                            pasteClipboard()
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.cyan)
+                        .cornerRadius(7)
+                        Button {
+                            clipboardItem = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color(red: 0.08, green: 0.10, blue: 0.14))
+                }
 
                 List {
                     if mode == .ubuntu {
@@ -2369,6 +2579,34 @@ private struct AGFilesView: View {
                                 } label: {
                                     Label("Extract Archive", systemImage: "archivebox")
                                 }
+                            }
+                            Button {
+                                renameDraft = item.name
+                                renamingItem = item
+                            } label: {
+                                Label(AGL10n.t("Rename", "Đổi tên"), systemImage: "pencil")
+                            }
+                            Button {
+                                clipboardItem = AGFileClipboardItem(
+                                    path: item.relativePath,
+                                    name: item.name,
+                                    source: mode,
+                                    isCut: false,
+                                    isDirectory: item.isDirectory
+                                )
+                            } label: {
+                                Label(AGL10n.t("Copy", "Sao chép"), systemImage: "doc.on.doc")
+                            }
+                            Button {
+                                clipboardItem = AGFileClipboardItem(
+                                    path: item.relativePath,
+                                    name: item.name,
+                                    source: mode,
+                                    isCut: true,
+                                    isDirectory: item.isDirectory
+                                )
+                            } label: {
+                                Label(AGL10n.t("Cut", "Cắt"), systemImage: "scissors")
                             }
                             Button {
                                 exportItem(item, asShare: false)
@@ -2509,6 +2747,20 @@ private struct AGFilesView: View {
                     createNewFolder()
                 }
                 Button("Cancel", role: .cancel) { newFolderName = "" }
+            }
+            .alert(AGL10n.t("Rename", "Đổi tên"), isPresented: Binding(
+                get: { renamingItem != nil },
+                set: { if !$0 { renamingItem = nil } }
+            )) {
+                TextField(AGL10n.t("New name", "Tên mới"), text: $renameDraft)
+                    .textInputAutocapitalization(.never)
+                Button(AGL10n.t("Save", "Lưu")) {
+                    if let target = renamingItem {
+                        renameItem(target, to: renameDraft)
+                    }
+                    renamingItem = nil
+                }
+                Button(AGL10n.t("Cancel", "Huỷ"), role: .cancel) { renamingItem = nil }
             }
             .alert("Files", isPresented: Binding(
                 get: { alertMessage != nil },
@@ -2695,6 +2947,119 @@ private struct AGFilesView: View {
             }
         } else {
             try? workspace.deleteItem(item.relativePath)
+        }
+    }
+
+    private func renameItem(_ item: AGWorkspaceFile, to rawName: String) {
+        let newName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty, newName != item.name else { return }
+        if newName.contains("/") {
+            alertMessage = AGL10n.t("File name cannot contain '/'.", "Tên tệp không được chứa ký tự '/'.")
+            return
+        }
+        if mode == .ubuntu {
+            let parent = (item.relativePath as NSString).deletingLastPathComponent
+            let dest = parent == "/" ? "/\(newName)" : "\(parent)/\(newName)"
+            Task {
+                let out = await agent.runUbuntuShell("mv \(shellQuote(item.relativePath)) \(shellQuote(dest)) 2>&1", system: system)
+                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && !trimmed.hasPrefix("[Exited 0]") {
+                    alertMessage = trimmed
+                }
+                loadUbuntuDir(ubuntuPath)
+            }
+        } else {
+            let parent = (item.relativePath as NSString).deletingLastPathComponent
+            let destRel = parent.isEmpty ? newName : "\(parent)/\(newName)"
+            let srcURL = workspace.rootURL.appendingPathComponent(item.relativePath)
+            let destURL = workspace.rootURL.appendingPathComponent(destRel)
+            do {
+                try FileManager.default.moveItem(at: srcURL, to: destURL)
+                workspace.refresh()
+            } catch {
+                alertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func pasteClipboard() {
+        guard let clip = clipboardItem else { return }
+        if clip.source == .ubuntu && mode == .ubuntu {
+            let destDir = ubuntuPath.isEmpty ? "/root" : ubuntuPath
+            let dest = destDir == "/" ? "/\(clip.name)" : "\(destDir)/\(clip.name)"
+            if clip.isCut && clip.path == dest {
+                clipboardItem = nil
+                return
+            }
+            Task {
+                let cmd = clip.isCut
+                    ? "mv \(shellQuote(clip.path)) \(shellQuote(dest)) 2>&1"
+                    : "cp -a \(shellQuote(clip.path)) \(shellQuote(dest)) 2>&1"
+                let out = await agent.runUbuntuShell(cmd, system: system, timeoutSeconds: 120)
+                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && !trimmed.hasPrefix("[Exited 0]") {
+                    alertMessage = trimmed
+                }
+                if clip.isCut { clipboardItem = nil }
+                loadUbuntuDir(destDir)
+            }
+            return
+        }
+
+        if clip.source == .workspace && mode == .workspace {
+            let destRel = workspace.currentRelativePath.isEmpty ? clip.name : "\(workspace.currentRelativePath)/\(clip.name)"
+            let srcURL = workspace.rootURL.appendingPathComponent(clip.path)
+            let destURL = workspace.rootURL.appendingPathComponent(destRel)
+            do {
+                if clip.isCut {
+                    try FileManager.default.moveItem(at: srcURL, to: destURL)
+                    clipboardItem = nil
+                } else {
+                    try FileManager.default.copyItem(at: srcURL, to: destURL)
+                }
+                workspace.refresh()
+            } catch {
+                alertMessage = error.localizedDescription
+            }
+            return
+        }
+
+        // Cross-source copy/move between Ubuntu and Workspace (files only)
+        if clip.isDirectory {
+            alertMessage = AGL10n.t("Switch to the same location (Ubuntu or Workspace) to copy/move folders.", "Hãy chuyển về cùng vị trí (Ubuntu hoặc Workspace) để sao chép/cắt thư mục.")
+            return
+        }
+        Task {
+            guard let fs = system.guestFileSystem else {
+                alertMessage = AGL10n.t("Ubuntu filesystem is not ready.", "Hệ thống tệp Ubuntu chưa sẵn sàng.")
+                return
+            }
+            do {
+                if clip.source == .ubuntu && mode == .workspace {
+                    let data = try await fs.contents(of: clip.path)
+                    let destRel = workspace.currentRelativePath.isEmpty ? clip.name : "\(workspace.currentRelativePath)/\(clip.name)"
+                    let destURL = workspace.rootURL.appendingPathComponent(destRel)
+                    try data.write(to: destURL, options: .atomic)
+                    if clip.isCut {
+                        _ = await agent.runUbuntuShell("rm -f \(shellQuote(clip.path))", system: system)
+                        clipboardItem = nil
+                    }
+                    workspace.refresh()
+                } else if clip.source == .workspace && mode == .ubuntu {
+                    let srcURL = workspace.rootURL.appendingPathComponent(clip.path)
+                    let data = try Data(contentsOf: srcURL, options: .mappedIfSafe)
+                    let destDir = ubuntuPath.isEmpty ? "/root" : ubuntuPath
+                    let dest = destDir == "/" ? "/\(clip.name)" : "\(destDir)/\(clip.name)"
+                    try await fs.writeFile(dest, contents: data, permissions: 0o644)
+                    if clip.isCut {
+                        try? workspace.deleteItem(clip.path)
+                        clipboardItem = nil
+                    }
+                    loadUbuntuDir(destDir)
+                }
+            } catch {
+                alertMessage = error.localizedDescription
+            }
         }
     }
 
