@@ -1166,15 +1166,35 @@ final class AntigravityAgentEngine: ObservableObject {
                 do {
                     let activeLabel = selectedModel == "agy-default" ? "default" : selectedModel
                     activeToolName = "agy · \(activeLabel)"
-                    let (reply, usedModel) = try await sendViaAntigravityCLI(
-                        prompt: enrichedPrompt,
-                        attachedImages: attachedImages,
-                        priorMessages: priorMessages,
-                        system: system
-                    )
-                    messages.append(AGChatMessage(role: "assistant", text: reply, tools: ["agy · \(usedModel)"]))
-                    completedSuccessfully = true
-                    return
+                    let placeholder = AGChatMessage(role: "assistant", text: "", tools: ["agy · \(activeLabel)"])
+                    let streamID = placeholder.id
+                    messages.append(placeholder)
+                    do {
+                        let (reply, usedModel) = try await sendViaAntigravityCLI(
+                            prompt: enrichedPrompt,
+                            attachedImages: attachedImages,
+                            priorMessages: priorMessages,
+                            system: system,
+                            onUpdate: { [weak self] partial in
+                                guard let self, let idx = self.messages.firstIndex(where: { $0.id == streamID }) else { return }
+                                self.messages[idx].text = partial
+                            }
+                        )
+                        if let idx = messages.firstIndex(where: { $0.id == streamID }) {
+                            messages[idx].text = reply
+                            messages[idx].tools = ["agy · \(usedModel)"]
+                        } else {
+                            messages.append(AGChatMessage(role: "assistant", text: reply, tools: ["agy · \(usedModel)"]))
+                        }
+                        completedSuccessfully = true
+                        return
+                    } catch {
+                        if let idx = messages.firstIndex(where: { $0.id == streamID }),
+                           messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            messages.remove(at: idx)
+                        }
+                        throw error
+                    }
                 } catch is CancellationError {
                     return
                 } catch {
@@ -1466,7 +1486,12 @@ final class AntigravityAgentEngine: ObservableObject {
         await runInUbuntu(command, system: system, timeoutSeconds: timeoutSeconds)
     }
 
-    private func runInUbuntu(_ command: String, system: LinuxSystem, timeoutSeconds: Int = 180) async -> String {
+    private func runInUbuntu(
+        _ command: String,
+        system: LinuxSystem,
+        timeoutSeconds: Int = 180,
+        onChunk: (@Sendable (String) -> Void)? = nil
+    ) async -> String {
         guard system.state == .running else {
             return "[Ubuntu VM is not running yet. Switch to the Terminal tab to wait for boot.]"
         }
@@ -1492,6 +1517,9 @@ final class AntigravityAgentEngine: ObservableObject {
                 var collected = Data()
                 while let data = await terminal.read() {
                     collected.append(data)
+                    if let onChunk, let chunk = String(data: data, encoding: .utf8), !chunk.isEmpty {
+                        onChunk(chunk)
+                    }
                 }
                 return String(data: collected, encoding: .utf8) ?? ""
             }
@@ -1616,7 +1644,8 @@ final class AntigravityAgentEngine: ObservableObject {
         prompt: String,
         attachedImages: [Data],
         priorMessages: [AGChatMessage],
-        system: LinuxSystem
+        system: LinuxSystem,
+        onUpdate: (@MainActor (String) -> Void)? = nil
     ) async throws -> (text: String, usedModel: String) {
         var imagePaths: [String] = []
         if !attachedImages.isEmpty, let fs = system.guestFileSystem {
@@ -1674,7 +1703,17 @@ final class AntigravityAgentEngine: ObservableObject {
         echo "__AGY_END__"
         rm -f "$PROMPT_FILE" \(cleanupPaths)
         """
-        let raw = await runInUbuntu(cmd, system: system, timeoutSeconds: 600)
+        let shouldFilter = UserDefaults.standard.object(forKey: "ag_filter_agy_noise") as? Bool ?? true
+        let streamBuffer = AGStreamAccumulator()
+        let raw = await runInUbuntu(cmd, system: system, timeoutSeconds: 600) { chunk in
+            guard let onUpdate else { return }
+            let snapshot = streamBuffer.append(chunk)
+            let live = Self.extractLiveAgyText(from: snapshot, filterNoise: shouldFilter)
+            guard !live.isEmpty else { return }
+            Task { @MainActor in
+                onUpdate(live)
+            }
+        }
         var cleaned = Self.stripANSI(raw).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         if let beginRange = cleaned.range(of: "__AGY_BEGIN__") {
             cleaned = String(cleaned[beginRange.upperBound...])
@@ -1688,7 +1727,6 @@ final class AntigravityAgentEngine: ObservableObject {
             exitCode = Int(tag.replacingOccurrences(of: "__AGY_EXIT__:", with: "")) ?? 0
             cleaned.removeSubrange(exitRange)
         }
-        let shouldFilter = UserDefaults.standard.object(forKey: "ag_filter_agy_noise") as? Bool ?? true
         if shouldFilter {
             cleaned = Self.filterAgyNoiseLines(cleaned)
         }
@@ -1703,6 +1741,40 @@ final class AntigravityAgentEngine: ObservableObject {
         }
         let usedLabel = (trimmedModel.isEmpty || trimmedModel == "agy-default") ? "default" : trimmedModel
         return (cleaned, usedLabel)
+    }
+
+    private nonisolated final class AGStreamAccumulator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var text = ""
+
+        func append(_ chunk: String) -> String {
+            lock.withLock {
+                text.append(chunk)
+                return text
+            }
+        }
+    }
+
+    private nonisolated static func extractLiveAgyText(from raw: String, filterNoise: Bool) -> String {
+        var s = stripANSI(raw)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        guard let beginRange = s.range(of: "__AGY_BEGIN__") else {
+            return ""
+        }
+        s = String(s[beginRange.upperBound...])
+        if let exitIdx = s.range(of: "__AGY_EXIT__:")?.lowerBound {
+            s = String(s[..<exitIdx])
+        }
+        if let endIdx = s.range(of: "__AGY_END__")?.lowerBound {
+            s = String(s[..<endIdx])
+        }
+        if filterNoise {
+            s = filterAgyNoiseLines(s)
+        }
+        return s
+            .replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .newlines)
     }
 
     private nonisolated static func filterAgyNoiseLines(_ text: String) -> String {
