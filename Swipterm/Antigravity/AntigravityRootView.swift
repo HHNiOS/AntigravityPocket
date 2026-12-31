@@ -2214,7 +2214,7 @@ private struct AGWorkspacePickerSheet: View {
             }
             .fileImporter(
                 isPresented: $showImporter,
-                allowedContentTypes: [.item],
+                allowedContentTypes: [.item, .data, .archive, .zip],
                 allowsMultipleSelection: true
             ) { result in
                 switch result {
@@ -2467,12 +2467,13 @@ private struct AGFilesView: View {
                     }
                 }
             }
-            .fileImporter(
-                isPresented: $showImporter,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true
-            ) { result in
-                handleImport(result)
+            .sheet(isPresented: $showImporter) {
+                AGImportDocumentPickerSheet(
+                    allowedContentTypes: [.item, .data, .archive, .zip],
+                    allowsMultipleSelection: true
+                ) { urls in
+                    handleImport(.success(urls))
+                }
             }
             .sheet(item: $selectedFile) { file in
                 NavigationStackCompat {
@@ -2701,23 +2702,35 @@ private struct AGFilesView: View {
         switch result {
         case let .success(urls):
             if mode == .ubuntu {
-                let base = ubuntuPath.isEmpty ? "/root" : ubuntuPath
+                let currentDir = ubuntuPath
                 Task {
+                    let base: String
+                    if !currentDir.isEmpty {
+                        base = currentDir
+                    } else {
+                        let home = await agent.runUbuntuShell("printf '%s' \"$HOME\"", system: system, timeoutSeconds: 10)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        base = home.hasPrefix("/") ? home : "/root"
+                    }
                     var imported: [String] = []
+                    guard let fs = system.guestFileSystem else {
+                        alertMessage = AGL10n.t("Ubuntu filesystem is not ready.", "Hệ thống tệp Ubuntu chưa sẵn sàng.")
+                        return
+                    }
                     for url in urls {
                         let accessed = url.startAccessingSecurityScopedResource()
                         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                         do {
-                            let data = try Data(contentsOf: url)
+                            let data = try Data(contentsOf: url, options: .mappedIfSafe)
                             let dest = base == "/" ? "/\(url.lastPathComponent)" : "\(base)/\(url.lastPathComponent)"
-                            try await system.guestFileSystem?.writeFile(dest, contents: data, permissions: 0o644)
+                            try await fs.writeFile(dest, contents: data, permissions: 0o644)
                             imported.append(url.lastPathComponent)
                         } catch {
                             alertMessage = error.localizedDescription
                         }
                     }
                     if !imported.isEmpty {
-                        alertMessage = "Imported to Ubuntu: \(imported.joined(separator: ", "))"
+                        alertMessage = AGL10n.t("Imported to Ubuntu: \(imported.joined(separator: ", "))", "Đã nhập vào Ubuntu: \(imported.joined(separator: ", "))")
                         loadUbuntuDir(base)
                     }
                 }
@@ -2838,6 +2851,37 @@ private struct AGFilesView: View {
 }
 
 // MARK: - Compatibility Helpers
+
+private struct AGImportDocumentPickerSheet: UIViewControllerRepresentable {
+    let allowedContentTypes: [UTType]
+    let allowsMultipleSelection: Bool
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: allowedContentTypes, asCopy: true)
+        picker.allowsMultipleSelection = allowsMultipleSelection
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+
+        init(onPick: @escaping ([URL]) -> Void) {
+            self.onPick = onPick
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
+        }
+    }
+}
 
 private struct AGPromptTextField: View {
     @Binding var text: String
