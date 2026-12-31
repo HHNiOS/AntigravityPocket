@@ -1,6 +1,5 @@
 import Perception
 import PhotosUI
-import SafariServices
 import SwiftUI
 import SwiptermKit
 import UIKit
@@ -313,16 +312,14 @@ private struct AGAgentView: View {
                                 showTheosSheet = true
                             } label: {
                                 Label(
-                                    agent.isTheosInstalled
-                                        ? AGL10n.t("PocketTheos (Ready)", "PocketTheos (Sẵn sàng)")
-                                        : AGL10n.t("PocketTheos Toolchain", "Cài đặt PocketTheos"),
+                                    "PocketTheos",
                                     systemImage: agent.isTheosInstalled ? "hammer.fill" : "hammer"
                                 )
                             }
                             Button {
                                 showSettings = true
                             } label: {
-                                Label(AGL10n.t("App & Terminal Settings", "Cài đặt Ứng dụng"), systemImage: "gearshape")
+                                Label(AGL10n.t("Settings", "Cài đặt"), systemImage: "gearshape")
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -336,12 +333,6 @@ private struct AGAgentView: View {
                     agent: agent,
                     system: system,
                     isPresented: $showKeySheet,
-                    onOpenTheosManager: {
-                        showKeySheet = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            showTheosSheet = true
-                        }
-                    },
                     onOpenAgyLogin: {
                         showKeySheet = false
                         agent.saveProviderSettings(provider: .antigravityCLI, key: "", baseURL: "", system: system)
@@ -796,58 +787,26 @@ private struct AGAgentView: View {
 
 }
 
-private struct AGOAuthURLItem: Identifiable {
-    let url: URL
-    var id: String { url.absoluteString }
-}
-
-private struct AGOAuthSafariSheet: UIViewControllerRepresentable {
-    let url: URL
-
-    func makeUIViewController(context: Context) -> SFSafariViewController {
-        let config = SFSafariViewController.Configuration()
-        config.entersReaderIfAvailable = false
-        let vc = SFSafariViewController(url: url, configuration: config)
-        vc.dismissButtonStyle = .done
-        return vc
-    }
-
-    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
-}
-
 private struct AGProviderSettingsSheet: View {
     @ObservedObject var agent: AntigravityAgentEngine
     let system: LinuxSystem
     @Binding var isPresented: Bool
-    let onOpenTheosManager: () -> Void
     let onOpenAgyLogin: () -> Void
     let onOpenOAuthTerminal: () -> Void
 
     @State private var provider: AGAIProvider = .gemini
     @State private var apiKey = ""
     @State private var baseURL = ""
-    @State private var selectedModelDraft = ""
-    @State private var customModel = ""
     @State private var authCodeInput = ""
     @State private var cliStatus = ""
     @State private var isSettingUp = false
-    @State private var isRefreshingModels = false
-    @State private var safariAuthItem: AGOAuthURLItem?
     @State private var lastAutoSubmittedCode = ""
-
-    private var providerModelChoices: [String] {
-        var list = agent.models(for: provider)
-        if !selectedModelDraft.isEmpty, !list.contains(selectedModelDraft) {
-            list.insert(selectedModelDraft, at: 0)
-        }
-        return list
-    }
 
     var body: some View {
         NavigationStackCompat {
             Form {
-                Section("AI Provider") {
-                    Picker("Provider", selection: $provider) {
+                Section(AGL10n.t("Provider", "Nhà cung cấp")) {
+                    Picker(AGL10n.t("Provider", "Nhà cung cấp"), selection: $provider) {
                         ForEach(AGAIProvider.allCases) { p in
                             Text(p.displayName).tag(p)
                         }
@@ -856,17 +815,10 @@ private struct AGProviderSettingsSheet: View {
                     .onChangeCompat(of: provider) { newProvider in
                         apiKey = agent.apiKey(for: newProvider)
                         baseURL = agent.baseURL(for: newProvider)
-                        selectedModelDraft = agent.savedModel(for: newProvider)
-                        customModel = ""
                         cliStatus = ""
                         Task {
                             if newProvider == .antigravityCLI {
                                 await agent.refreshAgyAuthStatus(system: system)
-                            }
-                            await agent.fetchAvailableModels(for: newProvider, system: system)
-                            let refreshed = agent.savedModel(for: newProvider)
-                            if !refreshed.isEmpty {
-                                selectedModelDraft = refreshed
                             }
                         }
                     }
@@ -878,7 +830,7 @@ private struct AGProviderSettingsSheet: View {
                             Image(systemName: agent.isAgySignedIn ? "checkmark.seal.fill" : "exclamationmark.circle")
                                 .foregroundColor(agent.isAgySignedIn ? .green : .orange)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(agent.isAgySignedIn ? AGL10n.t("Signed in to Antigravity CLI", "Đã đăng nhập Antigravity CLI") : AGL10n.t("Not signed in yet", "Chưa đăng nhập"))
+                                Text(agent.isAgySignedIn ? AGL10n.t("Signed in", "Đã đăng nhập") : AGL10n.t("Not signed in", "Chưa đăng nhập"))
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(.white)
                                 if !agent.agyAccountSummary.isEmpty {
@@ -904,7 +856,7 @@ private struct AGProviderSettingsSheet: View {
                         } label: {
                             HStack {
                                 Label(
-                                    agent.isAgySignedIn ? AGL10n.t("Switch Google Account (Pro)", "Đổi tài khoản Google (Pro)") : AGL10n.t("1-Tap Sign in with Google (Pro)", "Đăng nhập Google (Pro)"),
+                                    agent.isAgySignedIn ? AGL10n.t("Switch Google Account", "Đổi tài khoản Google") : AGL10n.t("Sign in with Google", "Đăng nhập Google"),
                                     systemImage: "person.badge.key.fill"
                                 )
                                 .foregroundColor(.white)
@@ -917,87 +869,71 @@ private struct AGProviderSettingsSheet: View {
                             Button {
                                 UIApplication.shared.open(authURL)
                             } label: {
-                                Label(AGL10n.t("Open in Safari", "Mở lại trong Safari"), systemImage: "safari.fill")
+                                Label(AGL10n.t("Open in Safari", "Mở lại Safari"), systemImage: "safari.fill")
                                     .foregroundColor(.cyan)
                             }
 
-                            Button {
-                                safariAuthItem = AGOAuthURLItem(url: authURL)
-                            } label: {
-                                Label(AGL10n.t("Open In-App Browser", "Mở trình duyệt trong app"), systemImage: "globe")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-
                             if agent.agyAuthNeedsManualCode {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    HStack(spacing: 8) {
-                                        TextField("Authorization code (4/...)", text: $authCodeInput)
-                                            .textInputAutocapitalization(.never)
-                                            .autocorrectionDisabled()
-                                        Button("Paste & Verify") {
-                                            if let clip = UIPasteboard.general.string,
-                                               !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                                authCodeInput = AntigravityAgentEngine.extractOAuthCode(from: clip)
-                                            }
-                                            agent.submitAgyAuthCode(authCodeInput)
+                                HStack(spacing: 8) {
+                                    TextField("Code (4/...)", text: $authCodeInput)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                    Button(AGL10n.t("Verify", "Xác nhận")) {
+                                        if let clip = UIPasteboard.general.string,
+                                           !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                            authCodeInput = AntigravityAgentEngine.extractOAuthCode(from: clip)
                                         }
-                                        .buttonStyle(.borderedProminent)
+                                        agent.submitAgyAuthCode(authCodeInput)
                                     }
-                                    if !authCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                        Button("Verify Typed Code") {
-                                            agent.submitAgyAuthCode(authCodeInput)
-                                        }
-                                        .font(.caption)
-                                    }
+                                    .buttonStyle(.borderedProminent)
                                 }
                             } else {
-                                Text(AGL10n.t("Auto-callback enabled — no copy/paste needed.", "Đã bật tự nhận callback — không cần copy/paste mã."))
+                                Text(AGL10n.t("Auto-callback enabled.", "Tự động nhận callback."))
                                     .font(.caption)
                                     .foregroundColor(.green)
                             }
                         }
 
-                        if agent.isAgySignedIn {
-                            Button(role: .destructive) {
-                                Task { await agent.logoutAgy(system: system) }
+                        Menu {
+                            Button {
+                                guard !isSettingUp else { return }
+                                isSettingUp = true
+                                cliStatus = "Installing / updating agy..."
+                                Task {
+                                    let out = await agent.installAntigravityCLI(system: system)
+                                    cliStatus = out
+                                    isSettingUp = false
+                                }
                             } label: {
-                                Label("Sign Out of Antigravity CLI", systemImage: "rectangle.portrait.and.arrow.right")
+                                Label(AGL10n.t("Install / Update agy", "Cài / Cập nhật agy"), systemImage: "arrow.down.circle")
                             }
-                        }
-
-                        Button {
-                            guard !isSettingUp else { return }
-                            isSettingUp = true
-                            cliStatus = "Installing / checking agy CLI in Ubuntu (zero-RAM host fetch)..."
-                            Task {
-                                let out = await agent.installAntigravityCLI(system: system)
-                                cliStatus = out
-                                isSettingUp = false
+                            Button {
+                                onOpenAgyLogin()
+                            } label: {
+                                Label(AGL10n.t("Open in Terminal", "Mở Terminal"), systemImage: "terminal")
+                            }
+                            if agent.isAgySignedIn {
+                                Button(role: .destructive) {
+                                    Task { await agent.logoutAgy(system: system) }
+                                } label: {
+                                    Label(AGL10n.t("Sign Out", "Đăng xuất"), systemImage: "rectangle.portrait.and.arrow.right")
+                                }
                             }
                         } label: {
                             HStack {
-                                Label("Install / Update agy Binary", systemImage: "arrow.down.circle.fill")
+                                Label(AGL10n.t("CLI Tools", "Công cụ CLI"), systemImage: "wrench.and.screwdriver")
+                                    .foregroundColor(.secondary)
                                 Spacer()
                                 if isSettingUp { ProgressView() }
                             }
                         }
-
-                        Button {
-                            onOpenAgyLogin()
-                        } label: {
-                            Label("Open agy TUI in Terminal", systemImage: "terminal")
-                                .foregroundColor(.secondary)
-                        }
                     } header: {
-                        Text("Antigravity CLI (Headless OAuth)")
-                    } footer: {
-                        Text(AGL10n.t("Uses native loopback OAuth forwarding so Safari completes sign-in automatically with no copy/paste.", "Tự động mở cổng callback OAuth nội bộ để Safari đăng nhập xong là tự xác thực luôn, không cần copy/paste mã."))
+                        Text("Antigravity CLI")
                     }
 
                     let combinedStatus = !agent.agyAuthStatus.isEmpty ? agent.agyAuthStatus : cliStatus
                     if !combinedStatus.isEmpty {
-                        Section("Auth Status") {
+                        Section(AGL10n.t("Status", "Trạng thái")) {
                             Text(combinedStatus)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundColor(.secondary)
@@ -1008,14 +944,14 @@ private struct AGProviderSettingsSheet: View {
                         Button {
                             onOpenOAuthTerminal()
                         } label: {
-                            Label("Sign in with Google (Pro) / OAuth", systemImage: "person.badge.key.fill")
+                            Label(AGL10n.t("OAuth Login (Terminal)", "Đăng nhập OAuth"), systemImage: "person.badge.key.fill")
                                 .foregroundColor(.white)
                         }
 
                         Button {
                             guard !isSettingUp else { return }
                             isSettingUp = true
-                            cliStatus = "Installing & starting OpenCode server in Ubuntu..."
+                            cliStatus = "Starting OpenCode server..."
                             Task {
                                 let out = await agent.setupAndStartOpenCode(system: system)
                                 cliStatus = out
@@ -1023,19 +959,19 @@ private struct AGProviderSettingsSheet: View {
                             }
                         } label: {
                             HStack {
-                                Label("1-Tap: Install & Start OpenCode Server", systemImage: "play.circle.fill")
+                                Label(AGL10n.t("Install & Start OpenCode", "Cài & Chạy OpenCode"), systemImage: "play.circle.fill")
                                 Spacer()
                                 if isSettingUp { ProgressView() }
                             }
                         }
                     } header: {
-                        Text("OpenCode (Subscription / OAuth)")
+                        Text("OpenCode")
                     } footer: {
-                        Text("Uses OpenCode running inside Ubuntu ARM64 so you can log in with your Google Pro, ChatGPT Plus, or Claude Pro account without API key fees.")
+                        Text(AGL10n.t("Run OpenCode in Ubuntu for subscription OAuth.", "Chạy OpenCode trong Ubuntu để dùng gói đăng ký OAuth."))
                     }
 
                     if !cliStatus.isEmpty {
-                        Section("Status") {
+                        Section(AGL10n.t("Status", "Trạng thái")) {
                             Text(cliStatus)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundColor(.secondary)
@@ -1049,134 +985,17 @@ private struct AGProviderSettingsSheet: View {
                     }
                 }
 
-                Section {
-                    let groupedChoices = AGModelGroup.group(providerModelChoices)
-                    let activeGroup = groupedChoices.first { $0.variants.contains(where: { $0.fullID == selectedModelDraft }) }
-
-                    Picker("Model AI", selection: Binding(
-                        get: { activeGroup?.baseID ?? selectedModelDraft },
-                        set: { newBase in
-                            if let grp = groupedChoices.first(where: { $0.baseID == newBase }) {
-                                let chosen = grp.preferredVariantID(matching: selectedModelDraft)
-                                selectedModelDraft = chosen
-                                agent.selectModel(chosen, for: provider, system: system)
-                            }
-                        }
-                    )) {
-                        ForEach(groupedChoices) { grp in
-                            Text(grp.displayName).tag(grp.baseID)
-                        }
-                    }
-                    .pickerStyle(.menu)
-
-                    if let grp = activeGroup, grp.variants.count > 1 {
-                        HStack(spacing: 8) {
-                            Text(AGL10n.t("Thinking", "Mức suy nghĩ"))
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                            Spacer()
-                            ForEach(grp.variants) { v in
-                                let isSelected = (v.fullID == selectedModelDraft)
-                                Button {
-                                    selectedModelDraft = v.fullID
-                                    agent.selectModel(v.fullID, for: provider, system: system)
-                                } label: {
-                                    Text(v.tierLabel)
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundColor(isSelected ? .black : .white)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(isSelected ? Color.cyan : Color.white.opacity(0.08))
-                                        .cornerRadius(7)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        TextField(
-                            provider == .antigravityCLI
-                                ? "Custom CLI Model (e.g. gemini-4-carbon-high)"
-                                : (provider == .opencode ? "Custom Model (e.g. google/gemini-2.5-pro)" : "Custom Model ID"),
-                            text: $customModel
-                        )
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                        if !customModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Button("Use") {
-                                let trimmed = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !trimmed.isEmpty else { return }
-                                agent.selectModel(trimmed, for: provider, system: system)
-                                selectedModelDraft = trimmed
-                                customModel = ""
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    }
-
-                    Button {
-                        guard !isRefreshingModels else { return }
-                        isRefreshingModels = true
-                        Task {
-                            await agent.fetchAvailableModels(for: provider, system: system)
-                            let updated = agent.models(for: provider)
-                            if !updated.contains(selectedModelDraft), let first = updated.first {
-                                selectedModelDraft = first
-                            }
-                            isRefreshingModels = false
-                        }
-                    } label: {
-                        HStack {
-                            Label(
-                                provider == .antigravityCLI ? "Sync Models from agy CLI" : "Refresh Model AI List",
-                                systemImage: "arrow.clockwise"
-                            )
-                            Spacer()
-                            if isRefreshingModels { ProgressView() }
-                        }
-                    }
-                } header: {
-                    Text("Model AI")
-                } footer: {
-                    Text(provider == .antigravityCLI
-                         ? "Passed directly via 'agy --model <id>' and synced to ~/.gemini/antigravity-cli/settings.json. Choose 'agy-default' to let Antigravity CLI use its account default."
-                         : "Pick from available models or enter any custom Model ID.")
-                }
-
                 if provider != .gemini && provider != .antigravityCLI {
-                    Section {
+                    Section("Endpoint") {
                         TextField("https://api.example.com/v1", text: $baseURL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
-                    } header: {
-                        Text("API Endpoint")
-                    } footer: {
-                        Text(provider == .opencode
-                             ? "Default: http://127.0.0.1:4096."
-                             : "Supports OpenAI-compatible /v1 or full /chat/completions URLs.")
-                    }
-                }
-
-                Section("iOS Tweak Toolchain (Low-RAM)") {
-                    Button {
-                        onOpenTheosManager()
-                    } label: {
-                        HStack {
-                            Label("PocketTheos Environment", systemImage: "hammer.fill")
-                                .foregroundColor(.cyan)
-                            Spacer()
-                            Text(agent.isTheosInstalled ? "Ready" : "Install")
-                                .font(.caption)
-                                .foregroundColor(agent.isTheosInstalled ? .green : .secondary)
-                        }
                     }
                 }
 
             }
-            .navigationTitle("API, Model AI & Tools")
+            .navigationTitle(AGL10n.t("API & Provider", "API & Nhà cung cấp"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1186,13 +1005,11 @@ private struct AGProviderSettingsSheet: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(AGL10n.t("Save & Activate", "Lưu & Kích hoạt")) {
+                    Button(AGL10n.t("Save", "Lưu")) {
                         agent.saveProviderSettings(
                             provider: provider,
                             key: apiKey,
                             baseURL: baseURL,
-                            selectedModelChoice: selectedModelDraft,
-                            customModel: customModel,
                             system: system
                         )
                         isPresented = false
@@ -1200,20 +1017,9 @@ private struct AGProviderSettingsSheet: View {
                     .font(.system(size: 15, weight: .semibold))
                 }
             }
-            .sheet(item: $safariAuthItem, onDismiss: {
-                tryAutoPasteOAuthCodeFromClipboard()
-            }) { item in
-                AGOAuthSafariSheet(url: item.url)
-                    .ignoresSafeArea()
-            }
             .onChangeCompat(of: agent.agyAuthURLTrigger) { _ in
                 if let url = agent.agyAuthURL {
                     UIApplication.shared.open(url)
-                }
-            }
-            .onChangeCompat(of: agent.isAgySignedIn) { signedIn in
-                if signedIn {
-                    safariAuthItem = nil
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
@@ -1231,13 +1037,10 @@ private struct AGProviderSettingsSheet: View {
                 provider = agent.selectedProvider
                 apiKey = agent.apiKey(for: provider)
                 baseURL = agent.baseURL(for: provider)
-                selectedModelDraft = agent.savedModel(for: provider)
                 Task {
                     if system.state == .running {
                         await agent.refreshAgyAuthStatus(system: system)
-                        await agent.refreshPocketTheosStatus(system: system)
                     }
-                    await agent.fetchAvailableModels(for: provider, system: system)
                 }
             }
             .onDisappear {
@@ -1408,6 +1211,8 @@ private struct AGModelPopoverCard: View {
     @State private var snapshotModels: [String] = []
     @State private var expandedGroup: AGModelGroup?
     @State private var isRefreshing = false
+    @State private var showCustomModelInput = false
+    @State private var customModelDraft = ""
 
     private var groupedModels: [AGModelGroup] {
         AGModelGroup.group(snapshotModels)
@@ -1417,11 +1222,20 @@ private struct AGModelPopoverCard: View {
         HStack(alignment: .bottom, spacing: 8) {
             // Left floating card: Model list
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(AGL10n.t("Model", "Model"))
+                HStack(spacing: 10) {
+                    Text("Model")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Color(white: 0.56))
                     Spacer()
+                    Button {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            showCustomModelInput.toggle()
+                        }
+                    } label: {
+                        Image(systemName: showCustomModelInput ? "minus" : "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(white: 0.56))
+                    }
                     Button {
                         guard !isRefreshing else { return }
                         isRefreshing = true
@@ -1440,17 +1254,42 @@ private struct AGModelPopoverCard: View {
                                 .foregroundColor(Color(white: 0.56))
                         }
                     }
-                    .padding(.trailing, 8)
-                    Button {
-                        onOpenProviderSettings()
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(Color(white: 0.56))
-                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
+
+                if showCustomModelInput {
+                    HStack(spacing: 6) {
+                        TextField("Custom model ID", text: $customModelDraft)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.white)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.06))
+                            .cornerRadius(6)
+                        Button(AGL10n.t("Use", "Dùng")) {
+                            let trimmed = customModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { return }
+                            agent.selectModel(trimmed, system: system)
+                            snapshotModels = agent.models(for: agent.selectedProvider)
+                            customModelDraft = ""
+                            showCustomModelInput = false
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                isPresented = false
+                            }
+                        }
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color.white)
+                        .cornerRadius(6)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+                }
 
                 Rectangle()
                     .fill(Color.white.opacity(0.08))
@@ -1673,7 +1512,7 @@ private struct AGPocketTheosSheet: View {
                         Task { await agent.installPocketTheos(sdkVersion: sdkVersion, system: system) }
                     } label: {
                         Label(
-                            agent.isTheosInstalled ? "Repair / Switch SDK (Zero-RAM Stream)" : "1-Tap Install PocketTheos (No OOM)",
+                            agent.isTheosInstalled ? "Reinstall / Switch SDK" : "Install PocketTheos",
                             systemImage: "arrow.down.circle.fill"
                         )
                         .foregroundColor(.cyan)
@@ -1737,7 +1576,7 @@ private struct AGPocketTheosSheet: View {
                         createAndBuildSampleProject(buildImmediately: true)
                     } label: {
                         HStack {
-                            Label("Create & Build (.deb / .dylib)", systemImage: "hammer.fill")
+                            Label("Create & Build", systemImage: "hammer.fill")
                             Spacer()
                             if isCreatingProject { ProgressView() }
                         }
@@ -1753,7 +1592,7 @@ private struct AGPocketTheosSheet: View {
                         sessionManager.addSession(shortcut: shortcut)
                         selectedTab = 3
                     } label: {
-                        Label("Open PocketTheos in Terminal", systemImage: "terminal")
+                        Label("Open in Terminal", systemImage: "terminal")
                             .foregroundColor(.secondary)
                     }
                 }
@@ -1881,13 +1720,13 @@ private struct AGMessageRow: View, Equatable {
                                 Button(role: .destructive) {
                                     onDeleteAndRevert()
                                 } label: {
-                                    Label(AGL10n.t("Delete & Revert Code", "Xoá & Hoàn tác code"), systemImage: "arrow.uturn.backward.circle")
+                                    Label(AGL10n.t("Delete & Revert", "Xoá & Hoàn tác"), systemImage: "arrow.uturn.backward.circle")
                                 }
                                 .disabled(isBusy)
                                 Button(role: .destructive) {
                                     onDelete()
                                 } label: {
-                                    Label(AGL10n.t("Delete Message Only", "Chỉ xoá tin nhắn"), systemImage: "trash")
+                                    Label(AGL10n.t("Delete Only", "Chỉ xoá"), systemImage: "trash")
                                 }
                                 .disabled(isBusy)
                             } else {
@@ -1942,13 +1781,13 @@ private struct AGMessageRow: View, Equatable {
                     Button(role: .destructive) {
                         onDeleteAndRevert()
                     } label: {
-                        Label(AGL10n.t("Delete & Revert Code", "Xoá & Hoàn tác code"), systemImage: "arrow.uturn.backward.circle")
+                        Label(AGL10n.t("Delete & Revert", "Xoá & Hoàn tác"), systemImage: "arrow.uturn.backward.circle")
                     }
                     .disabled(isBusy)
                     Button(role: .destructive) {
                         onDelete()
                     } label: {
-                        Label(AGL10n.t("Delete Message Only", "Chỉ xoá tin nhắn"), systemImage: "trash")
+                        Label(AGL10n.t("Delete Only", "Chỉ xoá"), systemImage: "trash")
                     }
                     .disabled(isBusy)
                 } else {
@@ -1987,8 +1826,8 @@ private struct AGEditMessageSheet: View {
                     } label: {
                         Label(
                             message.checkpointID != nil
-                                ? AGL10n.t("Save, Revert Code & Resend", "Lưu, Hoàn tác code & Gửi lại")
-                                : AGL10n.t("Save & Resend", "Lưu & Gửi lại"),
+                                ? AGL10n.t("Revert & Resend", "Hoàn tác & Gửi lại")
+                                : AGL10n.t("Resend", "Gửi lại"),
                             systemImage: "arrow.clockwise.circle.fill"
                         )
                         .font(.system(size: 15, weight: .semibold))
