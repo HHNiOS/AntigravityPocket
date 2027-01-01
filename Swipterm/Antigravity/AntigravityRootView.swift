@@ -233,14 +233,7 @@ private struct AGAgentView: View {
                         AGModelPopoverCard(
                             agent: agent,
                             system: system,
-                            isPresented: $showModelPickerSheet,
-                            onOpenProviderSettings: {
-                                showModelPickerSheet = false
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                    keyDraft = agent.apiKey
-                                    showKeySheet = true
-                                }
-                            }
+                            isPresented: $showModelPickerSheet
                         )
                         .padding(.horizontal, 12)
                         .padding(.bottom, 58)
@@ -1177,7 +1170,6 @@ private struct AGModelPopoverCard: View {
     @ObservedObject var agent: AntigravityAgentEngine
     let system: LinuxSystem
     @Binding var isPresented: Bool
-    let onOpenProviderSettings: () -> Void
 
     @State private var snapshotModels: [String] = []
     @State private var expandedGroup: AGModelGroup?
@@ -1337,26 +1329,14 @@ private struct AGModelPopoverCard: View {
                     .fill(Color.white.opacity(0.08))
                     .frame(height: 1)
 
-                Button {
-                    onOpenProviderSettings()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "key.fill")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(Color(white: 0.58))
-                        Text(agent.selectedProvider.displayName)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(Color(white: 0.72))
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9.5))
-                            .foregroundColor(Color(white: 0.45))
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .contentShape(Rectangle())
+                HStack(spacing: 6) {
+                    Text(agent.selectedProvider.displayName)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Color(white: 0.72))
+                    Spacer()
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
             }
             .frame(maxWidth: expandedGroup != nil ? 232 : 290)
             .fixedSize(horizontal: false, vertical: true)
