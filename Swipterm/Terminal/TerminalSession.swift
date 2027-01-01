@@ -245,16 +245,21 @@ enum TerminalAppearance {
         return state
     }
 
+    private static let syncedDarkBackgroundHex = "#08080a"
+
     static func theme(_ settings: AppSettings) -> TerminalTheme {
         TerminalTheme(
-            light: configuration(themeName: settings.lightTheme, customText: settings.lightConfig),
-            dark: configuration(themeName: settings.darkTheme, customText: settings.darkConfig)
+            light: configuration(themeName: settings.lightTheme, customText: settings.lightConfig, isDark: false),
+            dark: configuration(themeName: settings.darkTheme, customText: settings.darkConfig, isDark: true)
         )
     }
 
-    private static func configuration(themeName: String, customText: String) -> TerminalConfiguration {
+    private static func configuration(themeName: String, customText: String, isDark: Bool) -> TerminalConfiguration {
         guard !themeName.isEmpty else {
             return TerminalConfiguration { builder in
+                if isDark {
+                    builder.withCustom("background", syncedDarkBackgroundHex)
+                }
                 for rawLine in customText.split(separator: "\n") {
                     let line = rawLine.trimmingCharacters(in: .whitespaces)
                     guard !line.hasPrefix("#"), let separator = line.firstIndex(of: "=") else { continue }
@@ -265,7 +270,19 @@ enum TerminalAppearance {
                 }
             }
         }
-        return GhosttyThemeCatalog.theme(named: themeName)!.toTerminalConfiguration()
+        let theme = GhosttyThemeCatalog.theme(named: themeName)!
+        if isDark {
+            return TerminalConfiguration { builder in
+                builder.withCustom("background", syncedDarkBackgroundHex)
+                builder.withCustom("foreground", "#\(theme.foreground)")
+                for index in 0 ..< 16 {
+                    if let hex = theme.palette[index] {
+                        builder.withCustom("palette", "\(index)=#\(hex)")
+                    }
+                }
+            }
+        }
+        return theme.toTerminalConfiguration()
     }
 
     static func fontConfiguration(_ settings: AppSettings) -> TerminalConfiguration {

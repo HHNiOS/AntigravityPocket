@@ -32,7 +32,7 @@ struct TerminalSidebarView: View {
                     bottomButtons
                 }
                 .background {
-                    (theme.map(Color.init) ?? Color(uiColor: .secondarySystemBackground))
+                    (theme.map(Color.init) ?? Color(red: 0.03, green: 0.03, blue: 0.04))
                         .ignoresSafeArea()
                 }
                 .modifier(ThemeColorSchemeModifier(colorScheme: theme?.colorScheme))

@@ -423,11 +423,20 @@ private struct AGAgentView: View {
                             canRevert: agent.checkpointIDForMessage(msg.id) != nil,
                             onDeleteAndRevert: {
                                 Task {
-                                    await agent.deleteMessageAndRevert(
+                                    if let draft = await agent.deleteMessageAndRevert(
                                         msg.id,
                                         workspace: workspace,
                                         system: system
-                                    )
+                                    ) {
+                                        if promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                           !draft.text.isEmpty {
+                                            promptText = draft.text
+                                        }
+                                        if pendingImages.isEmpty, !draft.images.isEmpty {
+                                            pendingImages = draft.images
+                                        }
+                                        isPromptFocused = true
+                                    }
                                 }
                             },
                             onDelete: {

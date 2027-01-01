@@ -127,9 +127,17 @@ final class AntigravityAgentEngine: ObservableObject {
     @Published var sessions: [AGChatSession] = []
     @Published var currentSessionID: UUID?
     @Published var messages: [AGChatMessage] = []
-    @Published var isThinking = false
-    @Published var activeToolName: String?
+    @Published private(set) var thinkingSessionIDs: Set<UUID> = []
+    @Published private(set) var activeToolNamesBySession: [UUID: String] = [:]
     @Published var errorMessage: String?
+
+    var isThinking: Bool {
+        currentSessionID.map { thinkingSessionIDs.contains($0) } ?? false
+    }
+
+    var activeToolName: String? {
+        currentSessionID.flatMap { activeToolNamesBySession[$0] }
+    }
 
     @Published var selectedProvider: AGAIProvider
     @Published var selectedModel: String
@@ -151,11 +159,11 @@ final class AntigravityAgentEngine: ObservableObject {
     @Published var theosInstallLog: String = ""
 
     private var historyContents: [[String: Any]] = []
-    private var openCodeSessionID: String?
+    private var openCodeSessionIDs: [UUID: String] = [:]
     private var agyAuthTerminal: LinuxTerminal?
     private var agyAuthTask: Task<Void, Never>?
     private var agyAuthForwardedPort: UInt16?
-    private var activeTask: Task<Void, Never>?
+    private var activeTasks: [UUID: Task<Void, Never>] = [:]
     private let sessionsFileURL: URL
     private let defaults = UserDefaults.standard
     private let persistenceQueue = DispatchQueue(label: "com.swipterm.antigravity.persistence", qos: .utility)
@@ -323,10 +331,11 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     func cancelCurrentRun() {
-        activeTask?.cancel()
-        activeTask = nil
-        isThinking = false
-        activeToolName = nil
+        guard let id = currentSessionID else { return }
+        activeTasks[id]?.cancel()
+        activeTasks.removeValue(forKey: id)
+        thinkingSessionIDs.remove(id)
+        activeToolNamesBySession.removeValue(forKey: id)
     }
 
     func fetchAvailableModels(for provider: AGAIProvider? = nil, system: LinuxSystem? = nil) async {
@@ -983,7 +992,6 @@ final class AntigravityAgentEngine: ObservableObject {
 
     func newChat() {
         persistCurrentSession()
-        openCodeSessionID = nil
         let session = AGChatSession(
             id: UUID(),
             title: "New Chat",
@@ -1023,6 +1031,11 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     func deleteSession(_ id: UUID) {
+        activeTasks[id]?.cancel()
+        activeTasks.removeValue(forKey: id)
+        thinkingSessionIDs.remove(id)
+        activeToolNamesBySession.removeValue(forKey: id)
+        openCodeSessionIDs.removeValue(forKey: id)
         if let deleted = sessions.first(where: { $0.id == id }) {
             let cpIDs = deleted.messages.compactMap(\.checkpointID)
             if !cpIDs.isEmpty {
@@ -1108,13 +1121,14 @@ final class AntigravityAgentEngine: ObservableObject {
         return nil
     }
 
+    @discardableResult
     func deleteMessageAndRevert(
         _ id: UUID,
         workspace: AntigravityWorkspace,
         system: LinuxSystem
-    ) async {
+    ) async -> (text: String, images: [Data])? {
         guard !isThinking,
-              let idx = messages.firstIndex(where: { $0.id == id }) else { return }
+              let idx = messages.firstIndex(where: { $0.id == id }) else { return nil }
 
         var cutIndex = idx
         var targetCheckpointID = messages[idx].checkpointID
@@ -1130,6 +1144,10 @@ final class AntigravityAgentEngine: ObservableObject {
             }
         }
 
+        let revertedPrompt: (text: String, images: [Data])? = messages[cutIndex].role == "user"
+            ? (text: messages[cutIndex].text, images: messages[cutIndex].images)
+            : nil
+
         if let cpID = targetCheckpointID {
             await revertToCheckpoint(cpID, workspace: workspace, system: system)
             let obsoleteCPs = messages[cutIndex...].compactMap(\.checkpointID)
@@ -1142,6 +1160,7 @@ final class AntigravityAgentEngine: ObservableObject {
 
         rebuildHistoryFromMessages()
         persistCurrentSession()
+        return revertedPrompt
     }
 
     private func revertToCheckpoint(
@@ -1297,38 +1316,149 @@ final class AntigravityAgentEngine: ObservableObject {
     }
 
     private func persistCurrentSession() {
-        trimHistoryIfNeeded()
-        guard let id = currentSessionID,
-              let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
-        sessions[idx].messages = messages
-        sessions[idx].model = selectedModel
-        sessions[idx].provider = selectedProvider
-        sessions[idx].updatedAt = Date()
-        if let encoded = try? JSONSerialization.data(withJSONObject: historyContents) {
-            sessions[idx].historyData = encoded
+        guard let id = currentSessionID else { return }
+        persistSession(id)
+    }
+
+    private func persistSession(
+        _ sessionID: UUID,
+        history: [[String: Any]]? = nil,
+        model: String? = nil,
+        provider: AGAIProvider? = nil
+    ) {
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        if sessionID == currentSessionID {
+            if let history {
+                historyContents = history
+            }
+            trimHistoryIfNeeded()
+            sessions[idx].messages = messages
+            sessions[idx].model = model ?? selectedModel
+            sessions[idx].provider = provider ?? selectedProvider
+            if let encoded = try? JSONSerialization.data(withJSONObject: historyContents) {
+                sessions[idx].historyData = encoded
+            }
+        } else {
+            if let history {
+                let trimmed = Self.trimmedHistory(history)
+                if let encoded = try? JSONSerialization.data(withJSONObject: trimmed) {
+                    sessions[idx].historyData = encoded
+                }
+            }
+            if let model {
+                sessions[idx].model = model
+            }
+            if let provider {
+                sessions[idx].provider = provider
+            }
         }
+        sessions[idx].updatedAt = Date()
         sessions.sort { $0.updatedAt > $1.updatedAt }
         saveSessionsToDisk()
     }
 
+    private func sessionMessages(for sessionID: UUID) -> [AGChatMessage] {
+        if currentSessionID == sessionID {
+            return messages
+        }
+        return sessions.first(where: { $0.id == sessionID })?.messages ?? []
+    }
+
+    private func sessionHistoryContents(for sessionID: UUID) -> [[String: Any]] {
+        if currentSessionID == sessionID {
+            return historyContents
+        }
+        guard let data = sessions.first(where: { $0.id == sessionID })?.historyData,
+              let decoded = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return decoded
+    }
+
+    private func appendMessage(_ message: AGChatMessage, to sessionID: UUID) {
+        if currentSessionID == sessionID {
+            messages.append(message)
+        } else if let idx = sessions.firstIndex(where: { $0.id == sessionID }) {
+            sessions[idx].messages.append(message)
+            sessions[idx].updatedAt = Date()
+        }
+    }
+
+    private func updateMessage(id messageID: UUID, in sessionID: UUID, mutate: (inout AGChatMessage) -> Void) {
+        if currentSessionID == sessionID {
+            if let idx = messages.firstIndex(where: { $0.id == messageID }) {
+                mutate(&messages[idx])
+            }
+        } else if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+                  let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == messageID }) {
+            mutate(&sessions[sIdx].messages[mIdx])
+        }
+    }
+
+    private func removeEmptyMessage(id messageID: UUID, in sessionID: UUID) {
+        if currentSessionID == sessionID {
+            if let idx = messages.firstIndex(where: { $0.id == messageID }),
+               messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                messages.remove(at: idx)
+            }
+        } else if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+                  let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == messageID }),
+                  sessions[sIdx].messages[mIdx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sessions[sIdx].messages.remove(at: mIdx)
+        }
+    }
+
+    private func upsertFinalAssistantMessage(streamID: UUID, text: String, tools: [String], in sessionID: UUID) {
+        if currentSessionID == sessionID {
+            if let idx = messages.firstIndex(where: { $0.id == streamID }) {
+                messages[idx].text = text
+                messages[idx].tools = tools
+            } else {
+                messages.append(AGChatMessage(role: "assistant", text: text, tools: tools))
+            }
+        } else if let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
+            if let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == streamID }) {
+                sessions[sIdx].messages[mIdx].text = text
+                sessions[sIdx].messages[mIdx].tools = tools
+            } else {
+                sessions[sIdx].messages.append(AGChatMessage(role: "assistant", text: text, tools: tools))
+            }
+            sessions[sIdx].updatedAt = Date()
+        }
+    }
+
+    private func setError(_ message: String, for sessionID: UUID) {
+        if currentSessionID == sessionID {
+            errorMessage = message
+        } else {
+            appendMessage(AGChatMessage(role: "assistant", text: "⚠️ \(message)"), to: sessionID)
+        }
+    }
+
     private func trimHistoryIfNeeded() {
+        historyContents = Self.trimmedHistory(historyContents)
+    }
+
+    private static func trimmedHistory(_ history: [[String: Any]]) -> [[String: Any]] {
+        var result = history
         let maxEntries = 32
-        if historyContents.count > maxEntries {
-            historyContents = Array(historyContents.suffix(maxEntries))
+        if result.count > maxEntries {
+            result = Array(result.suffix(maxEntries))
         }
         // Strip heavy inlineData base64 image payloads from older turns so RAM/sessions.json stay lean.
-        let keepRawImagesFrom = max(0, historyContents.count - 2)
+        let keepRawImagesFrom = max(0, result.count - 2)
         for i in 0..<keepRawImagesFrom {
-            guard var parts = historyContents[i]["parts"] as? [[String: Any]] else { continue }
+            guard var parts = result[i]["parts"] as? [[String: Any]] else { continue }
             var changed = false
             for j in parts.indices where parts[j]["inlineData"] != nil {
                 parts[j] = ["text": "[image omitted from older history]"]
                 changed = true
             }
             if changed {
-                historyContents[i]["parts"] = parts
+                result[i]["parts"] = parts
             }
         }
+        return result
     }
 
     private func loadSessions() {
@@ -1391,12 +1521,19 @@ final class AntigravityAgentEngine: ObservableObject {
         }
 
         errorMessage = nil
-        isThinking = true
-        activeToolName = nil
         requestNotificationPermissionIfNeeded()
 
         let displayPrompt = clean.isEmpty ? (attachedImages.isEmpty ? "Analyze attached files." : "Analyze attached image(s).") : clean
         ensureActiveSession(firstPrompt: displayPrompt)
+        guard let targetSessionID = currentSessionID else { return }
+
+        let runProvider = selectedProvider
+        var runModel = selectedModel
+        let runAPIKey = apiKey
+        let runBaseURL = customBaseURL
+
+        thinkingSessionIDs.insert(targetSessionID)
+        activeToolNamesBySession.removeValue(forKey: targetSessionID)
 
         let checkpointID = UUID()
         let rootURL = workspace.rootURL
@@ -1407,18 +1544,29 @@ final class AntigravityAgentEngine: ObservableObject {
             await captureUbuntuCheckpoint(checkpointID, system: system)
         }
 
-        let priorMessages = messages
-        messages.append(AGChatMessage(
+        guard thinkingSessionIDs.contains(targetSessionID),
+              sessions.contains(where: { $0.id == targetSessionID }) else {
+            return
+        }
+
+        let priorMessages = sessionMessages(for: targetSessionID)
+        appendMessage(AGChatMessage(
             role: "user",
             text: displayPrompt,
             tools: [],
             attachedFiles: attachedFiles,
             attachedImages: attachedImages.isEmpty ? nil : attachedImages,
             checkpointID: checkpointID
-        ))
+        ), to: targetSessionID)
 
-        let savedHistoryCount = historyContents.count
+        var sessionHistory = sessionHistoryContents(for: targetSessionID)
+        let savedHistoryCount = sessionHistory.count
         let enrichedPrompt = await buildEnrichedPrompt(displayPrompt, attachedFiles: attachedFiles, workspace: workspace, system: system)
+
+        guard thinkingSessionIDs.contains(targetSessionID),
+              sessions.contains(where: { $0.id == targetSessionID }) else {
+            return
+        }
 
         let task = Task { @MainActor in
             var activeTools: [String] = []
@@ -1427,72 +1575,78 @@ final class AntigravityAgentEngine: ObservableObject {
 
             defer {
                 if !completedSuccessfully {
-                    historyContents = Array(historyContents.prefix(savedHistoryCount))
+                    sessionHistory = Array(sessionHistory.prefix(savedHistoryCount))
                 }
-                isThinking = false
-                activeToolName = nil
-                activeTask = nil
-                persistCurrentSession()
+                thinkingSessionIDs.remove(targetSessionID)
+                activeToolNamesBySession.removeValue(forKey: targetSessionID)
+                activeTasks.removeValue(forKey: targetSessionID)
+                if sessions.contains(where: { $0.id == targetSessionID }) {
+                    persistSession(
+                        targetSessionID,
+                        history: runProvider == .gemini ? sessionHistory : nil,
+                        model: runModel,
+                        provider: runProvider
+                    )
+                }
                 if completedSuccessfully {
                     postCompletionNotification(reply: finalReplyForNotification ?? "")
                 }
             }
 
-            if selectedProvider == .antigravityCLI {
+            if runProvider == .antigravityCLI {
                 do {
-                    let activeLabel = selectedModel == "agy-default" ? "default" : selectedModel
-                    activeToolName = "agy · \(activeLabel)"
+                    let activeLabel = runModel == "agy-default" ? "default" : runModel
+                    activeToolNamesBySession[targetSessionID] = "agy · \(activeLabel)"
                     let placeholder = AGChatMessage(role: "assistant", text: "", tools: ["agy · \(activeLabel)"])
                     let streamID = placeholder.id
-                    messages.append(placeholder)
+                    appendMessage(placeholder, to: targetSessionID)
                     do {
                         let (reply, usedModel) = try await sendViaAntigravityCLI(
                             prompt: enrichedPrompt,
                             attachedImages: attachedImages,
                             priorMessages: priorMessages,
+                            model: runModel,
+                            apiKey: runAPIKey,
                             system: system,
                             onUpdate: { [weak self] partial in
-                                guard let self, let idx = self.messages.firstIndex(where: { $0.id == streamID }) else { return }
-                                self.messages[idx].text = partial
+                                self?.updateMessage(id: streamID, in: targetSessionID) { $0.text = partial }
                             }
                         )
-                        if let idx = messages.firstIndex(where: { $0.id == streamID }) {
-                            messages[idx].text = reply
-                            messages[idx].tools = ["agy · \(usedModel)"]
-                        } else {
-                            messages.append(AGChatMessage(role: "assistant", text: reply, tools: ["agy · \(usedModel)"]))
-                        }
+                        upsertFinalAssistantMessage(streamID: streamID, text: reply, tools: ["agy · \(usedModel)"], in: targetSessionID)
                         finalReplyForNotification = reply
                         completedSuccessfully = true
                         return
                     } catch {
-                        if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                           messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            messages.remove(at: idx)
-                        }
+                        removeEmptyMessage(id: streamID, in: targetSessionID)
                         throw error
                     }
                 } catch is CancellationError {
                     return
                 } catch {
-                    errorMessage = error.localizedDescription
+                    setError(error.localizedDescription, for: targetSessionID)
                     return
                 }
-            } else if selectedProvider == .opencode {
+            } else if runProvider == .opencode {
                 do {
                     system.network.setForwarding(ContainerPort(.tcp, 4096), enabled: true)
-                    let reply = try await sendViaOpenCode(prompt: enrichedPrompt, system: system)
-                    messages.append(AGChatMessage(role: "assistant", text: reply, tools: ["opencode"]))
+                    let reply = try await sendViaOpenCode(
+                        prompt: enrichedPrompt,
+                        sessionID: targetSessionID,
+                        model: runModel,
+                        baseURL: runBaseURL,
+                        system: system
+                    )
+                    appendMessage(AGChatMessage(role: "assistant", text: reply, tools: ["opencode"]), to: targetSessionID)
                     finalReplyForNotification = reply
                     completedSuccessfully = true
                     return
                 } catch is CancellationError {
                     return
                 } catch {
-                    errorMessage = error.localizedDescription
+                    setError(error.localizedDescription, for: targetSessionID)
                     return
                 }
-            } else if selectedProvider == .gemini {
+            } else if runProvider == .gemini {
                 var userParts: [[String: Any]] = [["text": enrichedPrompt]]
                 for imgData in attachedImages {
                     userParts.append([
@@ -1502,47 +1656,48 @@ final class AntigravityAgentEngine: ObservableObject {
                         ]
                     ])
                 }
-                historyContents.append(["role": "user", "parts": userParts])
-                persistCurrentSession()
+                sessionHistory.append(["role": "user", "parts": userParts])
+                persistSession(targetSessionID, history: sessionHistory, model: runModel, provider: runProvider)
 
                 let placeholder = AGChatMessage(role: "assistant", text: "", tools: activeTools)
                 let streamID = placeholder.id
-                messages.append(placeholder)
+                appendMessage(placeholder, to: targetSessionID)
 
                 let maxToolIterations = 25
                 for _ in 0..<maxToolIterations {
                     if Task.isCancelled {
-                        if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                           messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            messages.remove(at: idx)
-                        }
+                        removeEmptyMessage(id: streamID, in: targetSessionID)
                         return
                     }
                     do {
-                        let response = try await callGeminiWithRetry(workspace: workspace) { [weak self] partial in
-                            guard let self, let idx = self.messages.firstIndex(where: { $0.id == streamID }) else { return }
-                            self.messages[idx].text = partial
+                        let (response, resolvedModel) = try await callGeminiWithRetry(
+                            workspace: workspace,
+                            history: sessionHistory,
+                            model: runModel,
+                            apiKey: runAPIKey
+                        ) { [weak self] partial in
+                            self?.updateMessage(id: streamID, in: targetSessionID) { $0.text = partial }
+                        }
+                        if resolvedModel != runModel {
+                            runModel = resolvedModel
+                            if currentSessionID == targetSessionID && selectedProvider == .gemini {
+                                selectModel(resolvedModel)
+                            }
                         }
                         if Task.isCancelled {
-                            if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                               messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                messages.remove(at: idx)
-                            }
+                            removeEmptyMessage(id: streamID, in: targetSessionID)
                             return
                         }
 
                         guard let candidates = response["candidates"] as? [[String: Any]],
                               let content = candidates.first?["content"] as? [String: Any],
                               let parts = content["parts"] as? [[String: Any]] else {
-                            if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                               messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                messages.remove(at: idx)
-                            }
-                            errorMessage = AGL10n.t("Empty response from Gemini API.", "API Gemini trả về phản hồi rỗng.")
+                            removeEmptyMessage(id: streamID, in: targetSessionID)
+                            setError(AGL10n.t("Empty response from Gemini API.", "API Gemini trả về phản hồi rỗng."), for: targetSessionID)
                             return
                         }
 
-                        historyContents.append(["role": "model", "parts": parts])
+                        sessionHistory.append(["role": "model", "parts": parts])
 
                         var functionCalls: [(name: String, args: [String: Any])] = []
                         var textChunks: [String] = []
@@ -1559,12 +1714,7 @@ final class AntigravityAgentEngine: ObservableObject {
 
                         if functionCalls.isEmpty {
                             let finalText = textChunks.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                            if let idx = messages.firstIndex(where: { $0.id == streamID }) {
-                                messages[idx].text = finalText
-                                messages[idx].tools = activeTools
-                            } else {
-                                messages.append(AGChatMessage(role: "assistant", text: finalText, tools: activeTools))
-                            }
+                            upsertFinalAssistantMessage(streamID: streamID, text: finalText, tools: activeTools, in: targetSessionID)
                             finalReplyForNotification = finalText
                             completedSuccessfully = true
                             return
@@ -1574,10 +1724,8 @@ final class AntigravityAgentEngine: ObservableObject {
                         for call in functionCalls {
                             if Task.isCancelled { return }
                             activeTools.append(call.name)
-                            activeToolName = call.name
-                            if let idx = messages.firstIndex(where: { $0.id == streamID }) {
-                                messages[idx].tools = activeTools
-                            }
+                            activeToolNamesBySession[targetSessionID] = call.name
+                            updateMessage(id: streamID, in: targetSessionID) { $0.tools = activeTools }
                             let result = await executeTool(name: call.name, args: call.args, workspace: workspace, system: system)
                             responseParts.append([
                                 "functionResponse": [
@@ -1586,30 +1734,21 @@ final class AntigravityAgentEngine: ObservableObject {
                                 ]
                             ])
                         }
-                        historyContents.append(["role": "user", "parts": responseParts])
+                        sessionHistory.append(["role": "user", "parts": responseParts])
                     } catch is CancellationError {
-                        if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                           messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            messages.remove(at: idx)
-                        }
+                        removeEmptyMessage(id: streamID, in: targetSessionID)
                         return
                     } catch {
-                        if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                           messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            messages.remove(at: idx)
-                        }
-                        errorMessage = error.localizedDescription
+                        removeEmptyMessage(id: streamID, in: targetSessionID)
+                        setError(error.localizedDescription, for: targetSessionID)
                         return
                     }
                 }
-                if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                   messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    messages.remove(at: idx)
-                }
-                errorMessage = AGL10n.t(
+                removeEmptyMessage(id: streamID, in: targetSessionID)
+                setError(AGL10n.t(
                     "Reached max tool iterations (\(maxToolIterations)). The model kept calling tools without a final reply.",
                     "Đã đạt giới hạn \(maxToolIterations) lượt gọi công cụ liên tiếp mà AI chưa trả lời xong."
-                )
+                ), for: targetSessionID)
             } else {
                 var openAIMessages: [[String: Any]] = [
                     ["role": "system", "content": buildSystemPrompt(workspace: workspace)]
@@ -1630,44 +1769,39 @@ final class AntigravityAgentEngine: ObservableObject {
                     }
                     openAIMessages.append(["role": "user", "content": contentItems])
                 }
-                persistCurrentSession()
+                persistSession(targetSessionID, model: runModel, provider: runProvider)
 
                 let placeholder = AGChatMessage(role: "assistant", text: "", tools: activeTools)
                 let streamID = placeholder.id
-                messages.append(placeholder)
+                appendMessage(placeholder, to: targetSessionID)
 
                 let maxToolIterations = 25
                 for _ in 0..<maxToolIterations {
                     if Task.isCancelled {
-                        if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                           messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            messages.remove(at: idx)
-                        }
+                        removeEmptyMessage(id: streamID, in: targetSessionID)
                         return
                     }
                     do {
-                        let response = try await callOpenAICompatible(messages: openAIMessages) { [weak self] partial in
-                            guard let self, let idx = self.messages.firstIndex(where: { $0.id == streamID }) else { return }
-                            self.messages[idx].text = partial
+                        let response = try await callOpenAICompatible(
+                            messages: openAIMessages,
+                            model: runModel,
+                            apiKey: runAPIKey,
+                            baseURL: runBaseURL
+                        ) { [weak self] partial in
+                            self?.updateMessage(id: streamID, in: targetSessionID) { $0.text = partial }
                         }
                         if Task.isCancelled {
-                            if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                               messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                messages.remove(at: idx)
-                            }
+                            removeEmptyMessage(id: streamID, in: targetSessionID)
                             return
                         }
 
                         guard let choices = response["choices"] as? [[String: Any]],
                               let message = choices.first?["message"] as? [String: Any] else {
-                            if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                               messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                messages.remove(at: idx)
-                            }
-                            errorMessage = AGL10n.t(
-                                "Empty response from \(selectedProvider.displayName) API.",
-                                "API \(selectedProvider.displayName) trả về phản hồi rỗng."
-                            )
+                            removeEmptyMessage(id: streamID, in: targetSessionID)
+                            setError(AGL10n.t(
+                                "Empty response from \(runProvider.displayName) API.",
+                                "API \(runProvider.displayName) trả về phản hồi rỗng."
+                            ), for: targetSessionID)
                             return
                         }
 
@@ -1675,12 +1809,7 @@ final class AntigravityAgentEngine: ObservableObject {
                         let toolCalls = message["tool_calls"] as? [[String: Any]] ?? []
 
                         if toolCalls.isEmpty {
-                            if let idx = messages.firstIndex(where: { $0.id == streamID }) {
-                                messages[idx].text = textContent
-                                messages[idx].tools = activeTools
-                            } else {
-                                messages.append(AGChatMessage(role: "assistant", text: textContent, tools: activeTools))
-                            }
+                            upsertFinalAssistantMessage(streamID: streamID, text: textContent, tools: activeTools, in: targetSessionID)
                             finalReplyForNotification = textContent
                             completedSuccessfully = true
                             return
@@ -1707,10 +1836,8 @@ final class AntigravityAgentEngine: ObservableObject {
                             let args = (try? JSONSerialization.jsonObject(with: Data(rawArgs.utf8)) as? [String: Any]) ?? [:]
 
                             activeTools.append(name)
-                            activeToolName = name
-                            if let idx = messages.firstIndex(where: { $0.id == streamID }) {
-                                messages[idx].tools = activeTools
-                            }
+                            activeToolNamesBySession[targetSessionID] = name
+                            updateMessage(id: streamID, in: targetSessionID) { $0.tools = activeTools }
                             let result = await executeTool(name: name, args: args, workspace: workspace, system: system)
                             openAIMessages.append([
                                 "role": "tool",
@@ -1719,32 +1846,23 @@ final class AntigravityAgentEngine: ObservableObject {
                             ])
                         }
                     } catch is CancellationError {
-                        if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                           messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            messages.remove(at: idx)
-                        }
+                        removeEmptyMessage(id: streamID, in: targetSessionID)
                         return
                     } catch {
-                        if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                           messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            messages.remove(at: idx)
-                        }
-                        errorMessage = error.localizedDescription
+                        removeEmptyMessage(id: streamID, in: targetSessionID)
+                        setError(error.localizedDescription, for: targetSessionID)
                         return
                     }
                 }
-                if let idx = messages.firstIndex(where: { $0.id == streamID }),
-                   messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    messages.remove(at: idx)
-                }
-                errorMessage = AGL10n.t(
+                removeEmptyMessage(id: streamID, in: targetSessionID)
+                setError(AGL10n.t(
                     "Reached max tool iterations (\(maxToolIterations)). The model kept calling tools without a final reply.",
                     "Đã đạt giới hạn \(maxToolIterations) lượt gọi công cụ liên tiếp mà AI chưa trả lời xong."
-                )
+                ), for: targetSessionID)
             }
         }
 
-        activeTask = task
+        activeTasks[targetSessionID] = task
         await task.value
     }
 
@@ -1983,15 +2101,19 @@ final class AntigravityAgentEngine: ObservableObject {
 
     private func callGeminiWithRetry(
         workspace: AntigravityWorkspace,
+        history: [[String: Any]],
+        model: String,
+        apiKey: String,
         onTextUpdate: (@MainActor (String) -> Void)? = nil
-    ) async throws -> [String: Any] {
+    ) async throws -> ([String: Any], String) {
         do {
-            return try await callGemini(workspace: workspace, model: selectedModel, onTextUpdate: onTextUpdate)
+            let res = try await callGemini(workspace: workspace, history: history, model: model, apiKey: apiKey, onTextUpdate: onTextUpdate)
+            return (res, model)
         } catch let err as NSError where err.code == 429 || err.code == 404 {
             if err.code == 429 {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if let retryOk = try? await callGemini(workspace: workspace, model: selectedModel, onTextUpdate: onTextUpdate) {
-                    return retryOk
+                if let retryOk = try? await callGemini(workspace: workspace, history: history, model: model, apiKey: apiKey, onTextUpdate: onTextUpdate) {
+                    return (retryOk, model)
                 }
             }
 
@@ -2002,15 +2124,14 @@ final class AntigravityAgentEngine: ObservableObject {
                 "gemini-2.0-flash-lite",
                 "gemini-2.5-pro"
             ]
-            var candidates: [String] = preferredFallbacks.filter { $0 != selectedModel && availableModels.contains($0) }
-            for m in availableModels where m != selectedModel && !candidates.contains(m) && m.lowercased().contains("flash") {
+            var candidates: [String] = preferredFallbacks.filter { $0 != model && availableModels.contains($0) }
+            for m in availableModels where m != model && !candidates.contains(m) && m.lowercased().contains("flash") {
                 candidates.append(m)
             }
             for fallback in candidates.prefix(4) {
                 if Task.isCancelled { throw CancellationError() }
-                if let ok = try? await callGemini(workspace: workspace, model: fallback, onTextUpdate: onTextUpdate) {
-                    selectModel(fallback)
-                    return ok
+                if let ok = try? await callGemini(workspace: workspace, history: history, model: fallback, apiKey: apiKey, onTextUpdate: onTextUpdate) {
+                    return (ok, fallback)
                 }
             }
             throw err
@@ -2019,7 +2140,9 @@ final class AntigravityAgentEngine: ObservableObject {
 
     private func callGemini(
         workspace: AntigravityWorkspace,
+        history: [[String: Any]],
         model: String,
+        apiKey: String,
         onTextUpdate: (@MainActor (String) -> Void)? = nil
     ) async throws -> [String: Any] {
         let urlString = "https://generativelanguage.googleapis.com/v1beta/models/\(model):streamGenerateContent?alt=sse&key=\(apiKey)"
@@ -2029,7 +2152,7 @@ final class AntigravityAgentEngine: ObservableObject {
 
         let body: [String: Any] = [
             "systemInstruction": ["parts": [["text": buildSystemPrompt(workspace: workspace)]]],
-            "contents": historyContents,
+            "contents": history,
             "tools": [["functionDeclarations": geminiToolDeclarations]]
         ]
 
@@ -2096,6 +2219,8 @@ final class AntigravityAgentEngine: ObservableObject {
         prompt: String,
         attachedImages: [Data],
         priorMessages: [AGChatMessage],
+        model: String,
+        apiKey: String,
         system: LinuxSystem,
         onUpdate: (@MainActor (String) -> Void)? = nil
     ) async throws -> (text: String, usedModel: String) {
@@ -2125,7 +2250,7 @@ final class AntigravityAgentEngine: ObservableObject {
         }
         fullPrompt += "User:\n\(prompt)"
 
-        let trimmedModel = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let modelFlag: String
         if trimmedModel.isEmpty || trimmedModel == "agy-default" {
             modelFlag = ""
@@ -2890,17 +3015,23 @@ final class AntigravityAgentEngine: ObservableObject {
 
     // MARK: - OpenCode Server Transport
 
-    private func sendViaOpenCode(prompt: String, system: LinuxSystem) async throws -> String {
-        let base = Self.normalizedBaseURL(customBaseURL)
-        if openCodeSessionID == nil {
+    private func sendViaOpenCode(
+        prompt: String,
+        sessionID: UUID,
+        model: String,
+        baseURL: String,
+        system: LinuxSystem
+    ) async throws -> String {
+        let base = Self.normalizedBaseURL(baseURL)
+        if openCodeSessionIDs[sessionID] == nil {
             do {
-                openCodeSessionID = try await createOpenCodeSession(base: base)
+                openCodeSessionIDs[sessionID] = try await createOpenCodeSession(base: base)
             } catch {
                 _ = await setupAndStartOpenCode(system: system)
-                openCodeSessionID = try await createOpenCodeSession(base: base)
+                openCodeSessionIDs[sessionID] = try await createOpenCodeSession(base: base)
             }
         }
-        guard let sid = openCodeSessionID,
+        guard let sid = openCodeSessionIDs[sessionID],
               let url = URL(string: "\(base)/session/\(sid)/message") else {
             throw NSError(domain: "OpenCode", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: AGL10n.t("Invalid OpenCode URL: \(base)", "URL OpenCode không hợp lệ: \(base)")
@@ -2910,9 +3041,9 @@ final class AntigravityAgentEngine: ObservableObject {
         var payload: [String: Any] = [
             "parts": [["type": "text", "text": prompt]]
         ]
-        if let slash = selectedModel.firstIndex(of: "/") {
-            let pid = String(selectedModel[..<slash])
-            let mid = String(selectedModel[selectedModel.index(after: slash)...])
+        if let slash = model.firstIndex(of: "/") {
+            let pid = String(model[..<slash])
+            let mid = String(model[model.index(after: slash)...])
             if !pid.isEmpty, !mid.isEmpty {
                 payload["model"] = ["providerID": pid, "modelID": mid]
             }
@@ -2979,9 +3110,12 @@ final class AntigravityAgentEngine: ObservableObject {
 
     private func callOpenAICompatible(
         messages: [[String: Any]],
+        model: String,
+        apiKey: String,
+        baseURL: String,
         onTextUpdate: (@MainActor (String) -> Void)? = nil
     ) async throws -> [String: Any] {
-        let base = Self.normalizedBaseURL(customBaseURL)
+        let base = Self.normalizedBaseURL(baseURL)
         guard let url = URL(string: "\(base)/chat/completions") else {
             throw NSError(domain: "AntigravityAgent", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: AGL10n.t("Invalid Base URL: \(base)", "Base URL không hợp lệ: \(base)")
@@ -2989,21 +3123,23 @@ final class AntigravityAgentEngine: ObservableObject {
         }
 
         do {
-            return try await postOpenAI(url: url, messages: messages, includeTools: true, onTextUpdate: onTextUpdate)
+            return try await postOpenAI(url: url, messages: messages, model: model, apiKey: apiKey, includeTools: true, onTextUpdate: onTextUpdate)
         } catch let err as NSError where err.code == 400 || err.code == 422 {
             // Some third-party OpenAI-compatible gateways/models reject the `tools` parameter
-            return try await postOpenAI(url: url, messages: messages, includeTools: false, onTextUpdate: onTextUpdate)
+            return try await postOpenAI(url: url, messages: messages, model: model, apiKey: apiKey, includeTools: false, onTextUpdate: onTextUpdate)
         }
     }
 
     private func postOpenAI(
         url: URL,
         messages: [[String: Any]],
+        model: String,
+        apiKey: String,
         includeTools: Bool,
         onTextUpdate: (@MainActor (String) -> Void)? = nil
     ) async throws -> [String: Any] {
         var body: [String: Any] = [
-            "model": selectedModel,
+            "model": model,
             "messages": messages,
             "stream": true
         ]

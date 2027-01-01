@@ -161,8 +161,11 @@ private enum IDESyntaxHighlighter {
         if lower.hasSuffix(".swift") {
             return ("Swift", Color(red: 0.98, green: 0.45, blue: 0.24))
         }
-        if lower.hasSuffix(".m") || lower.hasSuffix(".mm") {
+        if lower.hasSuffix(".m") {
             return ("Obj-C", Color(red: 0.22, green: 0.74, blue: 0.97))
+        }
+        if lower.hasSuffix(".mm") {
+            return ("Obj-C++", Color(red: 0.22, green: 0.74, blue: 0.97))
         }
         if lower.hasSuffix(".c") || lower.hasSuffix(".cpp") || lower.hasSuffix(".cc") || lower.hasSuffix(".h") || lower.hasSuffix(".hpp") {
             return ("C/C++", Color(red: 0.38, green: 0.65, blue: 0.98))
@@ -192,8 +195,8 @@ private enum IDESyntaxHighlighter {
     }
 
     private static let numberRegex = try? NSRegularExpression(pattern: "\\b(0x[0-9a-fA-F]+|[0-9]+(\\.[0-9]+)?)\\b")
-    private static let typeRegex = try? NSRegularExpression(pattern: "\\b([A-Z][A-Za-z0-9_]{1,}|BOOL|NSInteger|NSUInteger|CGFloat|CGRect|CGPoint|CGSize|UIView|UIViewController|UIWindow|UIButton|UILabel|UIColor|NSString|NSArray|NSDictionary|NSURL|Data|String|Int|Double|Bool|View|some|Any|Void)\\b")
-    private static let keywordRegex = try? NSRegularExpression(pattern: "\\b(import|include|define|if|else|elif|endif|for|while|do|switch|case|default|break|continue|return|func|def|class|struct|enum|protocol|extension|let|var|const|static|private|public|internal|fileprivate|final|override|async|await|try|catch|throw|throws|guard|defer|in|is|as|nil|null|None|self|super|this|true|false|YES|NO|void|int|char|long|unsigned|signed|sizeof|typedef|extern|auto|id|instancetype|weak|strong|nonatomic|readonly|readwrite|export|local|then|fi|done|esac|function|from|with|yield|lambda|pass|raise|not|and|or)\\b")
+    private static let typeRegex = try? NSRegularExpression(pattern: "\\b([A-Z][A-Za-z0-9_]{1,}|BOOL|NSInteger|NSUInteger|CGFloat|CGRect|CGPoint|CGSize|UIView|UIViewController|UIWindow|UIButton|UILabel|UIColor|UIImage|UIFont|UIApplication|NSObject|NSString|NSArray|NSDictionary|NSNumber|NSData|NSError|NSURL|NSBundle|NSNotification|NSNotificationCenter|IMP|SEL|Class|Protocol|CALayer|CADisplayLink|DispatchQueue|dispatch_queue_t|CFStringRef|CFTypeRef|CGImageRef|Data|String|Int|Double|Bool|View|some|Any|Void)\\b")
+    private static let keywordRegex = try? NSRegularExpression(pattern: "\\b(import|include|define|if|else|elif|endif|for|while|do|switch|case|default|break|continue|return|goto|func|def|class|struct|enum|union|protocol|extension|let|var|const|static|private|public|protected|internal|fileprivate|final|override|virtual|inline|constexpr|constinit|consteval|explicit|mutable|friend|noexcept|decltype|alignof|alignas|namespace|using|template|typename|operator|new|delete|static_cast|reinterpret_cast|const_cast|dynamic_cast|async|await|try|catch|throw|throws|guard|defer|in|is|as|nil|null|nullptr|None|self|super|this|true|false|YES|NO|void|bool|int|short|char|long|float|double|unsigned|signed|volatile|sizeof|typeof|typedef|extern|auto|id|instancetype|weak|strong|copy|assign|retain|nonatomic|readonly|readwrite|nullable|nonnull|null_unspecified|size_t|ssize_t|uint8_t|int8_t|uint16_t|int16_t|uint32_t|int32_t|uint64_t|int64_t|uintptr_t|intptr_t|export|local|then|fi|done|esac|function|from|with|yield|lambda|pass|raise|not|and|or)\\b")
     private static let directiveRegex = try? NSRegularExpression(pattern: "(%[a-zA-Z_]+|#[a-zA-Z_]+|@[a-zA-Z_]+)")
     private static let stringRegex = try? NSRegularExpression(pattern: "(@?\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*')")
     private static let slashCommentRegex = try? NSRegularExpression(pattern: "(//[^\\n]*|/\\*[\\s\\S]*?\\*/)")
@@ -216,11 +219,12 @@ private enum IDESyntaxHighlighter {
             .paragraphStyle: paragraph,
         ]
         let attr = NSMutableAttributedString(string: text, attributes: baseAttrs)
-        guard enabled, !text.isEmpty, text.count <= 45_000 else {
+        guard enabled, !text.isEmpty else {
             return attr
         }
 
-        let nsRange = NSRange(location: 0, length: (text as NSString).length)
+        let fullLength = (text as NSString).length
+        let nsRange = NSRange(location: 0, length: min(fullLength, 150_000))
         let lower = filename.lowercased()
         let usesHashComments = lower.hasSuffix(".py")
             || lower.hasSuffix(".sh")
