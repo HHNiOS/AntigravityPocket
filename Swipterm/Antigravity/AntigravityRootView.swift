@@ -5,8 +5,8 @@ import SwiptermKit
 import UIKit
 import UniformTypeIdentifiers
 
-private enum AGL10n {
-    static var isVietnamese: Bool {
+enum AGL10n {
+    nonisolated static var isVietnamese: Bool {
         let pref = UserDefaults.standard.string(forKey: "ag_app_language") ?? "auto"
         switch pref {
         case "vi": return true
@@ -16,7 +16,7 @@ private enum AGL10n {
         }
     }
 
-    static func t(_ en: String, _ vi: String) -> String {
+    nonisolated static func t(_ en: String, _ vi: String) -> String {
         isVietnamese ? vi : en
     }
 }
@@ -157,8 +157,6 @@ private struct AGAgentView: View {
     @State private var pendingImages: [Data] = []
     @State private var showSkillBrowser = false
     @State private var didInitialSync = false
-    @State private var editingMessage: AGChatMessage?
-    @State private var editMessageDraft = ""
     @FocusState private var isPromptFocused: Bool
 
     private var activeSlashQuery: String? {
@@ -355,29 +353,6 @@ private struct AGAgentView: View {
                     }
                 )
             }
-            .sheet(item: $editingMessage) { msg in
-                AGEditMessageSheet(
-                    message: msg,
-                    draft: $editMessageDraft,
-                    onCancel: { editingMessage = nil },
-                    onSave: {
-                        agent.editMessage(msg.id, newText: editMessageDraft)
-                        editingMessage = nil
-                    },
-                    onSaveAndResend: msg.role == "user" ? {
-                        let newText = editMessageDraft
-                        editingMessage = nil
-                        Task {
-                            await agent.editAndResendMessage(
-                                msg.id,
-                                newText: newText,
-                                workspace: workspace,
-                                system: system
-                            )
-                        }
-                    } : nil
-                )
-            }
             .sheet(isPresented: $showTheosSheet) {
                 AGPocketTheosSheet(
                     agent: agent,
@@ -453,10 +428,6 @@ private struct AGAgentView: View {
                             message: msg,
                             isBusy: agent.isThinking,
                             canRevert: agent.checkpointIDForMessage(msg.id) != nil,
-                            onEdit: {
-                                editMessageDraft = msg.text
-                                editingMessage = msg
-                            },
                             onDeleteAndRevert: {
                                 Task {
                                     await agent.deleteMessageAndRevert(
@@ -1661,7 +1632,6 @@ private struct AGMessageRow: View, Equatable {
     let message: AGChatMessage
     let isBusy: Bool
     let canRevert: Bool
-    let onEdit: () -> Void
     let onDeleteAndRevert: () -> Void
     let onDelete: () -> Void
 
@@ -1710,12 +1680,6 @@ private struct AGMessageRow: View, Equatable {
                             } label: {
                                 Label(AGL10n.t("Copy", "Sao chép"), systemImage: "doc.on.doc")
                             }
-                            Button {
-                                onEdit()
-                            } label: {
-                                Label(AGL10n.t("Edit", "Sửa"), systemImage: "pencil")
-                            }
-                            .disabled(isBusy)
                             if canRevert {
                                 Button(role: .destructive) {
                                     onDeleteAndRevert()
@@ -1771,12 +1735,6 @@ private struct AGMessageRow: View, Equatable {
                 } label: {
                     Label(AGL10n.t("Copy", "Sao chép"), systemImage: "doc.on.doc")
                 }
-                Button {
-                    onEdit()
-                } label: {
-                    Label(AGL10n.t("Edit", "Sửa"), systemImage: "pencil")
-                }
-                .disabled(isBusy)
                 if canRevert {
                     Button(role: .destructive) {
                         onDeleteAndRevert()
@@ -1797,59 +1755,6 @@ private struct AGMessageRow: View, Equatable {
                         Label(AGL10n.t("Delete", "Xoá"), systemImage: "trash")
                     }
                     .disabled(isBusy)
-                }
-            }
-        }
-    }
-}
-
-private struct AGEditMessageSheet: View {
-    let message: AGChatMessage
-    @Binding var draft: String
-    let onCancel: () -> Void
-    let onSave: () -> Void
-    let onSaveAndResend: (() -> Void)?
-
-    var body: some View {
-        NavigationStackCompat {
-            VStack(spacing: 12) {
-                TextEditor(text: $draft)
-                    .font(.system(size: 15))
-                    .padding(8)
-                    .background(Color(white: 0.1))
-                    .cornerRadius(12)
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.1), lineWidth: 1))
-
-                if let onSaveAndResend {
-                    Button {
-                        onSaveAndResend()
-                    } label: {
-                        Label(
-                            message.checkpointID != nil
-                                ? AGL10n.t("Revert & Resend", "Hoàn tác & Gửi lại")
-                                : AGL10n.t("Resend", "Gửi lại"),
-                            systemImage: "arrow.clockwise.circle.fill"
-                        )
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Color.accentColor)
-                        .foregroundColor(.black)
-                        .cornerRadius(12)
-                    }
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            .padding()
-            .navigationTitle(AGL10n.t("Edit Message", "Sửa tin nhắn"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(AGL10n.t("Cancel", "Huỷ"), action: onCancel)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(AGL10n.t("Save", "Lưu"), action: onSave)
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }

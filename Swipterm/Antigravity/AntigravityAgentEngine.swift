@@ -1069,10 +1069,21 @@ final class AntigravityAgentEngine: ObservableObject {
         newChat()
     }
 
+    private func deletionEndIndex(startingAt idx: Int) -> Int {
+        guard messages[idx].role == "user" else { return idx + 1 }
+        var end = idx + 1
+        while end < messages.count && messages[end].role != "user" {
+            end += 1
+        }
+        return end
+    }
+
     func deleteMessage(_ id: UUID) {
-        guard !isThinking else { return }
-        let removedCPs = messages.filter { $0.id == id }.compactMap(\.checkpointID)
-        messages.removeAll { $0.id == id }
+        guard !isThinking,
+              let idx = messages.firstIndex(where: { $0.id == id }) else { return }
+        let endIdx = deletionEndIndex(startingAt: idx)
+        let removedCPs = messages[idx..<endIdx].compactMap(\.checkpointID)
+        messages.removeSubrange(idx..<endIdx)
         if !removedCPs.isEmpty {
             Task.detached(priority: .utility) {
                 AGWorkspaceCheckpointManager.deleteCheckpoints(removedCPs)
@@ -1125,50 +1136,12 @@ final class AntigravityAgentEngine: ObservableObject {
             messages.removeSubrange(cutIndex...)
             await cleanupCheckpoints(obsoleteCPs, system: system)
         } else {
-            messages.remove(at: idx)
+            let endIdx = deletionEndIndex(startingAt: idx)
+            messages.removeSubrange(idx..<endIdx)
         }
 
         rebuildHistoryFromMessages()
         persistCurrentSession()
-    }
-
-    func editMessage(_ id: UUID, newText: String) {
-        guard !isThinking else { return }
-        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let idx = messages.firstIndex(where: { $0.id == id }) else { return }
-        messages[idx].text = trimmed
-        rebuildHistoryFromMessages()
-        persistCurrentSession()
-    }
-
-    func editAndResendMessage(
-        _ id: UUID,
-        newText: String,
-        workspace: AntigravityWorkspace,
-        system: LinuxSystem
-    ) async {
-        guard !isThinking else { return }
-        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let idx = messages.firstIndex(where: { $0.id == id }) else { return }
-        let files = messages[idx].attachedFiles
-        let images = messages[idx].attachedImages ?? []
-        if let cpID = messages[idx].checkpointID {
-            await revertToCheckpoint(cpID, workspace: workspace, system: system)
-        }
-        let obsoleteCPs = messages[idx...].compactMap(\.checkpointID)
-        messages.removeSubrange(idx...)
-        await cleanupCheckpoints(obsoleteCPs, system: system)
-        rebuildHistoryFromMessages()
-        persistCurrentSession()
-        await send(
-            trimmed,
-            attachedFiles: files,
-            attachedImages: images,
-            workspace: workspace,
-            system: system
-        )
     }
 
     private func revertToCheckpoint(
@@ -1410,7 +1383,10 @@ final class AntigravityAgentEngine: ObservableObject {
         let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!clean.isEmpty || !attachedFiles.isEmpty || !attachedImages.isEmpty), !isThinking else { return }
         if selectedProvider.requiresAPIKey && apiKey.isEmpty {
-            errorMessage = "Tap the key icon above to set your \(selectedProvider.displayName) API Key."
+            errorMessage = AGL10n.t(
+                "Tap the key icon above to set your \(selectedProvider.displayName) API Key.",
+                "Nhấn biểu tượng chìa khoá ở trên để nhập API Key cho \(selectedProvider.displayName)."
+            )
             return
         }
 
@@ -1533,7 +1509,8 @@ final class AntigravityAgentEngine: ObservableObject {
                 let streamID = placeholder.id
                 messages.append(placeholder)
 
-                for _ in 0..<12 {
+                let maxToolIterations = 25
+                for _ in 0..<maxToolIterations {
                     if Task.isCancelled {
                         if let idx = messages.firstIndex(where: { $0.id == streamID }),
                            messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1561,7 +1538,7 @@ final class AntigravityAgentEngine: ObservableObject {
                                messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 messages.remove(at: idx)
                             }
-                            errorMessage = "Empty response from Gemini API"
+                            errorMessage = AGL10n.t("Empty response from Gemini API.", "API Gemini trả về phản hồi rỗng.")
                             return
                         }
 
@@ -1629,7 +1606,10 @@ final class AntigravityAgentEngine: ObservableObject {
                    messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     messages.remove(at: idx)
                 }
-                errorMessage = "Reached max tool iterations (12)."
+                errorMessage = AGL10n.t(
+                    "Reached max tool iterations (\(maxToolIterations)). The model kept calling tools without a final reply.",
+                    "Đã đạt giới hạn \(maxToolIterations) lượt gọi công cụ liên tiếp mà AI chưa trả lời xong."
+                )
             } else {
                 var openAIMessages: [[String: Any]] = [
                     ["role": "system", "content": buildSystemPrompt(workspace: workspace)]
@@ -1656,7 +1636,8 @@ final class AntigravityAgentEngine: ObservableObject {
                 let streamID = placeholder.id
                 messages.append(placeholder)
 
-                for _ in 0..<12 {
+                let maxToolIterations = 25
+                for _ in 0..<maxToolIterations {
                     if Task.isCancelled {
                         if let idx = messages.firstIndex(where: { $0.id == streamID }),
                            messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1683,7 +1664,10 @@ final class AntigravityAgentEngine: ObservableObject {
                                messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 messages.remove(at: idx)
                             }
-                            errorMessage = "Empty response from \(selectedProvider.displayName) API"
+                            errorMessage = AGL10n.t(
+                                "Empty response from \(selectedProvider.displayName) API.",
+                                "API \(selectedProvider.displayName) trả về phản hồi rỗng."
+                            )
                             return
                         }
 
@@ -1753,7 +1737,10 @@ final class AntigravityAgentEngine: ObservableObject {
                    messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     messages.remove(at: idx)
                 }
-                errorMessage = "Reached max tool iterations (12)."
+                errorMessage = AGL10n.t(
+                    "Reached max tool iterations (\(maxToolIterations)). The model kept calling tools without a final reply.",
+                    "Đã đạt giới hạn \(maxToolIterations) lượt gọi công cụ liên tiếp mà AI chưa trả lời xong."
+                )
             }
         }
 
@@ -2200,10 +2187,20 @@ final class AntigravityAgentEngine: ObservableObject {
             .replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if exitCode != 0 && !cleaned.isEmpty {
-            throw NSError(domain: "AntigravityCLI", code: exitCode, userInfo: [NSLocalizedDescriptionKey: "agy (\(trimmedModel.isEmpty ? "default" : trimmedModel)) exited \(exitCode): \(cleaned)"])
+            throw NSError(domain: "AntigravityCLI", code: exitCode, userInfo: [
+                NSLocalizedDescriptionKey: AGL10n.t(
+                    "agy (\(trimmedModel.isEmpty ? "default" : trimmedModel)) exited \(exitCode): \(cleaned)",
+                    "agy (\(trimmedModel.isEmpty ? "mặc định" : trimmedModel)) thoát với mã \(exitCode): \(cleaned)"
+                )
+            ])
         }
         if cleaned.isEmpty {
-            throw NSError(domain: "AntigravityCLI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Empty output from agy. Open Key -> Antigravity CLI -> Sign in with Google (Pro), or pick another Model AI."])
+            throw NSError(domain: "AntigravityCLI", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: AGL10n.t(
+                    "Empty output from agy. Open Key -> Antigravity CLI -> Sign in with Google (Pro), or pick another Model AI.",
+                    "agy không trả về kết quả. Mở Chìa khoá -> Antigravity CLI -> Đăng nhập Google (Pro), hoặc chọn Model AI khác."
+                )
+            ])
         }
         let usedLabel = (trimmedModel.isEmpty || trimmedModel == "agy-default") ? "default" : trimmedModel
         return (cleaned, usedLabel)
@@ -2905,7 +2902,9 @@ final class AntigravityAgentEngine: ObservableObject {
         }
         guard let sid = openCodeSessionID,
               let url = URL(string: "\(base)/session/\(sid)/message") else {
-            throw NSError(domain: "OpenCode", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid OpenCode URL: \(base)"])
+            throw NSError(domain: "OpenCode", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: AGL10n.t("Invalid OpenCode URL: \(base)", "URL OpenCode không hợp lệ: \(base)")
+            ])
         }
 
         var payload: [String: Any] = [
@@ -2930,7 +2929,9 @@ final class AntigravityAgentEngine: ObservableObject {
             throw NSError(domain: "OpenCode", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "OpenCode", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid OpenCode JSON response"])
+            throw NSError(domain: "OpenCode", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: AGL10n.t("Invalid OpenCode JSON response", "Phản hồi JSON từ OpenCode không hợp lệ")
+            ])
         }
         let parts = json["parts"] as? [[String: Any]] ?? []
         let texts = parts.compactMap { part -> String? in
@@ -2943,7 +2944,9 @@ final class AntigravityAgentEngine: ObservableObject {
 
     private func createOpenCodeSession(base: String) async throws -> String {
         guard let url = URL(string: "\(base)/session") else {
-            throw NSError(domain: "OpenCode", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid OpenCode URL"])
+            throw NSError(domain: "OpenCode", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: AGL10n.t("Invalid OpenCode URL", "URL OpenCode không hợp lệ")
+            ])
         }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.httpMethod = "POST"
@@ -2953,7 +2956,12 @@ final class AntigravityAgentEngine: ObservableObject {
         guard let http = resp as? HTTPURLResponse, http.statusCode < 400,
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = json["id"] as? String else {
-            throw NSError(domain: "OpenCode", code: -3, userInfo: [NSLocalizedDescriptionKey: "OpenCode server not ready on \(base). Open Key -> OpenCode and tap Install & Start."])
+            throw NSError(domain: "OpenCode", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: AGL10n.t(
+                    "OpenCode server not ready on \(base). Open Key -> OpenCode and tap Install & Start.",
+                    "Máy chủ OpenCode chưa sẵn sàng tại \(base). Mở Chìa khoá -> OpenCode rồi nhấn Cài & Chạy."
+                )
+            ])
         }
         return id
     }
@@ -2975,7 +2983,9 @@ final class AntigravityAgentEngine: ObservableObject {
     ) async throws -> [String: Any] {
         let base = Self.normalizedBaseURL(customBaseURL)
         guard let url = URL(string: "\(base)/chat/completions") else {
-            throw NSError(domain: "AntigravityAgent", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid Base URL: \(base)"])
+            throw NSError(domain: "AntigravityAgent", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: AGL10n.t("Invalid Base URL: \(base)", "Base URL không hợp lệ: \(base)")
+            ])
         }
 
         do {
@@ -3026,7 +3036,9 @@ final class AntigravityAgentEngine: ObservableObject {
                 jsonData.append(byte)
             }
             guard let json = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
-                throw NSError(domain: "OpenAIAPI", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid JSON response"])
+                throw NSError(domain: "OpenAIAPI", code: -2, userInfo: [
+                    NSLocalizedDescriptionKey: AGL10n.t("Invalid JSON response", "Phản hồi JSON không hợp lệ")
+                ])
             }
             return json
         }
@@ -3130,7 +3142,9 @@ final class AntigravityAgentEngine: ObservableObject {
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let err = json["error"] as? [String: Any],
            let message = err["message"] as? String {
-            let prefix = statusCode == 429 ? "HTTP 429 (Quota/Rate limit): " : "HTTP \(statusCode): "
+            let prefix = statusCode == 429
+                ? AGL10n.t("HTTP 429 (Quota/Rate limit): ", "HTTP 429 (Hết hạn mức / Quá tải): ")
+                : "HTTP \(statusCode): "
             return prefix + message
         }
         let raw = String(data: data, encoding: .utf8) ?? "HTTP \(statusCode)"
