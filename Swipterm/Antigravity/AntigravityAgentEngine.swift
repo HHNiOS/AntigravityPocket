@@ -116,10 +116,13 @@ struct AGChatSession: Identifiable, Codable, Equatable {
     var title: String
     var createdAt: Date
     var updatedAt: Date
+    var pinnedAt: Date? = nil
     var model: String
     var provider: AGAIProvider?
     var messages: [AGChatMessage]
     var historyData: Data
+
+    var isPinned: Bool { pinnedAt != nil }
 }
 
 @MainActor
@@ -991,18 +994,20 @@ final class AntigravityAgentEngine: ObservableObject {
     // MARK: - Session Management
 
     func newChat() {
-        persistCurrentSession()
+        persistCurrentSession(touchUpdatedAt: false)
+        let now = Date()
         let session = AGChatSession(
             id: UUID(),
             title: "New Chat",
-            createdAt: Date(),
-            updatedAt: Date(),
+            createdAt: now,
+            updatedAt: now,
             model: selectedModel,
             provider: selectedProvider,
             messages: [],
             historyData: Data("[]".utf8)
         )
-        sessions.insert(session, at: 0)
+        sessions.append(session)
+        sortSessions()
         currentSessionID = session.id
         messages = []
         historyContents = []
@@ -1012,7 +1017,7 @@ final class AntigravityAgentEngine: ObservableObject {
 
     func selectSession(_ id: UUID) {
         guard id != currentSessionID else { return }
-        persistCurrentSession()
+        persistCurrentSession(touchUpdatedAt: false)
         guard let session = sessions.first(where: { $0.id == id }) else { return }
         currentSessionID = session.id
         messages = session.messages
@@ -1028,6 +1033,13 @@ final class AntigravityAgentEngine: ObservableObject {
         } else {
             historyContents = []
         }
+    }
+
+    func togglePinSession(_ id: UUID) {
+        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[idx].pinnedAt = sessions[idx].pinnedAt == nil ? Date() : nil
+        sortSessions()
+        saveSessionsToDisk()
     }
 
     func deleteSession(_ id: UUID) {
@@ -1315,16 +1327,17 @@ final class AntigravityAgentEngine: ObservableObject {
         }
     }
 
-    private func persistCurrentSession() {
+    private func persistCurrentSession(touchUpdatedAt: Bool = true) {
         guard let id = currentSessionID else { return }
-        persistSession(id)
+        persistSession(id, touchUpdatedAt: touchUpdatedAt)
     }
 
     private func persistSession(
         _ sessionID: UUID,
         history: [[String: Any]]? = nil,
         model: String? = nil,
-        provider: AGAIProvider? = nil
+        provider: AGAIProvider? = nil,
+        touchUpdatedAt: Bool = true
     ) {
         guard let idx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
         if sessionID == currentSessionID {
@@ -1352,9 +1365,26 @@ final class AntigravityAgentEngine: ObservableObject {
                 sessions[idx].provider = provider
             }
         }
-        sessions[idx].updatedAt = Date()
-        sessions.sort { $0.updatedAt > $1.updatedAt }
+        if touchUpdatedAt {
+            sessions[idx].updatedAt = Date()
+        }
         saveSessionsToDisk()
+    }
+
+    private func sortSessions() {
+        sessions.sort { lhs, rhs in
+            switch (lhs.pinnedAt, rhs.pinnedAt) {
+            case let (lPin?, rPin?):
+                if lPin != rPin { return lPin < rPin }
+                return lhs.createdAt > rhs.createdAt
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                return lhs.createdAt > rhs.createdAt
+            }
+        }
     }
 
     private func sessionMessages(for sessionID: UUID) -> [AGChatMessage] {
@@ -1467,7 +1497,8 @@ final class AntigravityAgentEngine: ObservableObject {
               !decoded.isEmpty else {
             return
         }
-        sessions = decoded.sorted { $0.updatedAt > $1.updatedAt }
+        sessions = decoded
+        sortSessions()
         if let first = sessions.first {
             currentSessionID = first.id
             messages = first.messages
