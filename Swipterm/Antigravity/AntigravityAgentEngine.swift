@@ -1145,7 +1145,7 @@ final class AntigravityAgentEngine: ObservableObject {
         }
 
         let revertedPrompt: (text: String, images: [Data])? = messages[cutIndex].role == "user"
-            ? (text: messages[cutIndex].text, images: messages[cutIndex].images)
+            ? (text: messages[cutIndex].text, images: messages[cutIndex].attachedImages ?? [])
             : nil
 
         if let cpID = targetCheckpointID {
