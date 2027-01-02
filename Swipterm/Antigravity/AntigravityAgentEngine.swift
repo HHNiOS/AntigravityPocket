@@ -80,6 +80,43 @@ enum AGAIProvider: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+struct AGDiffLine: Identifiable, Codable, Equatable {
+    let id: UUID
+    let kind: String
+    let text: String
+
+    init(id: UUID = UUID(), kind: String, text: String) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+    }
+}
+
+struct AGFileDiff: Identifiable, Codable, Equatable {
+    let id: UUID
+    let path: String
+    let addedCount: Int
+    let removedCount: Int
+    let lines: [AGDiffLine]
+    let truncated: Bool
+
+    init(
+        id: UUID = UUID(),
+        path: String,
+        addedCount: Int,
+        removedCount: Int,
+        lines: [AGDiffLine],
+        truncated: Bool = false
+    ) {
+        self.id = id
+        self.path = path
+        self.addedCount = addedCount
+        self.removedCount = removedCount
+        self.lines = lines
+        self.truncated = truncated
+    }
+}
+
 struct AGChatMessage: Identifiable, Codable, Equatable {
     let id: UUID
     let role: String
@@ -88,6 +125,7 @@ struct AGChatMessage: Identifiable, Codable, Equatable {
     var attachedFiles: [String]
     var attachedImages: [Data]?
     var checkpointID: UUID?
+    var diffs: [AGFileDiff]?
     var timestamp: Date
 
     init(
@@ -98,6 +136,7 @@ struct AGChatMessage: Identifiable, Codable, Equatable {
         attachedFiles: [String] = [],
         attachedImages: [Data]? = nil,
         checkpointID: UUID? = nil,
+        diffs: [AGFileDiff]? = nil,
         timestamp: Date = Date()
     ) {
         self.id = id
@@ -107,6 +146,7 @@ struct AGChatMessage: Identifiable, Codable, Equatable {
         self.attachedFiles = attachedFiles
         self.attachedImages = attachedImages
         self.checkpointID = checkpointID
+        self.diffs = diffs
         self.timestamp = timestamp
     }
 }
@@ -137,6 +177,84 @@ final class AntigravityAgentEngine: ObservableObject {
 
     var activeToolName: String? {
         currentSessionID.flatMap { activeToolNamesBySession[$0] }
+    }
+
+    var estimatedContextTokens: Int {
+        let charCount = messages.reduce(0) { sum, msg in
+            let diffChars = (msg.diffs ?? []).reduce(0) { dSum, diff in
+                dSum + diff.lines.reduce(0) { $0 + $1.text.count }
+            }
+            return sum + msg.text.count + msg.attachedFiles.joined(separator: " ").count + diffChars
+        }
+        return max(0, (charCount / 4) + (messages.isEmpty ? 0 : 800))
+    }
+
+    var contextWindowLimit: Int {
+        let lower = selectedModel.lowercased()
+        if lower.contains("gemini") { return 1_000_000 }
+        if lower.contains("claude") { return 200_000 }
+        return 128_000
+    }
+
+    var contextUsageRatio: Double {
+        let limit = Double(max(1, contextWindowLimit))
+        return min(1.0, Double(estimatedContextTokens) / limit)
+    }
+
+    static func formattedTokenCount(_ count: Int) -> String {
+        if count >= 1_000_000 {
+            let val = Double(count) / 1_000_000.0
+            return val.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(val))M" : String(format: "%.1fM", val)
+        }
+        if count >= 1_000 {
+            let val = Double(count) / 1_000.0
+            return val >= 100 ? "\(Int(val.rounded()))k" : String(format: "%.1fk", val)
+        }
+        return "\(count)"
+    }
+
+    func exportMarkdown(for session: AGChatSession) -> String {
+        var lines: [String] = []
+        lines.append("# \(session.title)")
+        lines.append("")
+        lines.append("- **Model**: `\(session.model)`")
+        if let provider = session.provider {
+            lines.append("- **Provider**: `\(provider.displayName)`")
+        }
+        let formatter = ISO8601DateFormatter()
+        lines.append("- **Updated**: \(formatter.string(from: session.updatedAt))")
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+        for msg in session.messages {
+            let heading = msg.role == "user" ? "## User" : "## Assistant"
+            lines.append(heading)
+            lines.append("")
+            if !msg.attachedFiles.isEmpty {
+                lines.append("Attachments: " + msg.attachedFiles.map { "`\($0)`" }.joined(separator: ", "))
+                lines.append("")
+            }
+            if !msg.tools.isEmpty {
+                lines.append("Tools: " + Array(Set(msg.tools)).sorted().map { "`\($0)`" }.joined(separator: ", "))
+                lines.append("")
+            }
+            if !msg.text.isEmpty {
+                lines.append(msg.text)
+                lines.append("")
+            }
+            if let diffs = msg.diffs, !diffs.isEmpty {
+                for diff in diffs {
+                    lines.append("```diff")
+                    lines.append("// \(diff.path) (+\(diff.addedCount) -\(diff.removedCount))")
+                    for line in diff.lines {
+                        lines.append("\(line.kind)\(line.text)")
+                    }
+                    lines.append("```")
+                    lines.append("")
+                }
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     @Published var selectedProvider: AGAIProvider
@@ -1195,10 +1313,7 @@ final class AntigravityAgentEngine: ObservableObject {
     \\( -path './.antigravity' -o -path './.local' -o -path './.cache' -o -path './.npm' -o -path './.config' -o -path './.opencode' -o -path './.ssh' -o -path './.gnupg' -o -path './theos' -o -path '*/.git' -o -path '*/node_modules' -o -path '*/.theos' -o -path '*/.build' -o -path '*/packages' \\) -prune -o -type f -size -5120k ! -name '*.deb' ! -name '*.ipa' ! -name '*.zip' ! -name '*.tar*' -print
     """
 
-    private static let maxToolIterations = 200
-
     private func captureUbuntuCheckpoint(_ checkpointID: UUID, system: LinuxSystem) async {
-        guard system.state == .running else { return }
         let cpDir = "/var/tmp/ag_checkpoints/\(checkpointID.uuidString)"
         let script = """
         CP_DIR=\(Self.shellQuote(cpDir))
@@ -1539,6 +1654,19 @@ final class AntigravityAgentEngine: ObservableObject {
         activeToolNamesBySession.removeValue(forKey: targetSessionID)
 
         let checkpointID = UUID()
+        let rootURL = workspace.rootURL
+        await Task.detached(priority: .userInitiated) {
+            AGWorkspaceCheckpointManager.captureWorkspace(rootURL: rootURL, checkpointID: checkpointID)
+        }.value
+        if system.state == .running {
+            await captureUbuntuCheckpoint(checkpointID, system: system)
+        }
+
+        guard thinkingSessionIDs.contains(targetSessionID),
+              sessions.contains(where: { $0.id == targetSessionID }) else {
+            return
+        }
+
         let priorMessages = sessionMessages(for: targetSessionID)
         appendMessage(AGChatMessage(
             role: "user",
@@ -1551,6 +1679,12 @@ final class AntigravityAgentEngine: ObservableObject {
 
         var sessionHistory = sessionHistoryContents(for: targetSessionID)
         let savedHistoryCount = sessionHistory.count
+        let enrichedPrompt = await buildEnrichedPrompt(displayPrompt, attachedFiles: attachedFiles, workspace: workspace, system: system)
+
+        guard thinkingSessionIDs.contains(targetSessionID),
+              sessions.contains(where: { $0.id == targetSessionID }) else {
+            return
+        }
 
         let task = Task { @MainActor in
             var activeTools: [String] = []
@@ -1575,26 +1709,6 @@ final class AntigravityAgentEngine: ObservableObject {
                 if completedSuccessfully {
                     postCompletionNotification(reply: finalReplyForNotification ?? "")
                 }
-            }
-
-            let rootURL = workspace.rootURL
-            async let workspaceCheckpoint: Void = Task.detached(priority: .userInitiated) {
-                AGWorkspaceCheckpointManager.captureWorkspace(rootURL: rootURL, checkpointID: checkpointID)
-            }.value
-            async let ubuntuCheckpoint: Void = captureUbuntuCheckpoint(checkpointID, system: system)
-            async let enrichedPromptTask = buildEnrichedPrompt(
-                displayPrompt,
-                attachedFiles: attachedFiles,
-                workspace: workspace,
-                system: system
-            )
-            _ = await (workspaceCheckpoint, ubuntuCheckpoint)
-            let enrichedPrompt = await enrichedPromptTask
-
-            if Task.isCancelled { return }
-            guard thinkingSessionIDs.contains(targetSessionID),
-                  sessions.contains(where: { $0.id == targetSessionID }) else {
-                return
             }
 
             if runProvider == .antigravityCLI {
@@ -1667,7 +1781,7 @@ final class AntigravityAgentEngine: ObservableObject {
                 let streamID = placeholder.id
                 appendMessage(placeholder, to: targetSessionID)
 
-                let maxToolIterations = Self.maxToolIterations
+                let maxToolIterations = 25
                 for _ in 0..<maxToolIterations {
                     if Task.isCancelled {
                         removeEmptyMessage(id: streamID, in: targetSessionID)
@@ -1730,7 +1844,18 @@ final class AntigravityAgentEngine: ObservableObject {
                             activeTools.append(call.name)
                             activeToolNamesBySession[targetSessionID] = call.name
                             updateMessage(id: streamID, in: targetSessionID) { $0.tools = activeTools }
-                            let result = await executeTool(name: call.name, args: call.args, workspace: workspace, system: system)
+                            let result = await executeTool(
+                                name: call.name,
+                                args: call.args,
+                                workspace: workspace,
+                                system: system
+                            ) { [weak self] diff in
+                                self?.updateMessage(id: streamID, in: targetSessionID) {
+                                    var list = $0.diffs ?? []
+                                    list.append(diff)
+                                    $0.diffs = list
+                                }
+                            }
                             responseParts.append([
                                 "functionResponse": [
                                     "name": call.name,
@@ -1779,7 +1904,7 @@ final class AntigravityAgentEngine: ObservableObject {
                 let streamID = placeholder.id
                 appendMessage(placeholder, to: targetSessionID)
 
-                let maxToolIterations = Self.maxToolIterations
+                let maxToolIterations = 25
                 for _ in 0..<maxToolIterations {
                     if Task.isCancelled {
                         removeEmptyMessage(id: streamID, in: targetSessionID)
@@ -1842,7 +1967,18 @@ final class AntigravityAgentEngine: ObservableObject {
                             activeTools.append(name)
                             activeToolNamesBySession[targetSessionID] = name
                             updateMessage(id: streamID, in: targetSessionID) { $0.tools = activeTools }
-                            let result = await executeTool(name: name, args: args, workspace: workspace, system: system)
+                            let result = await executeTool(
+                                name: name,
+                                args: args,
+                                workspace: workspace,
+                                system: system
+                            ) { [weak self] diff in
+                                self?.updateMessage(id: streamID, in: targetSessionID) {
+                                    var list = $0.diffs ?? []
+                                    list.append(diff)
+                                    $0.diffs = list
+                                }
+                            }
                             openAIMessages.append([
                                 "role": "tool",
                                 "tool_call_id": callID,
@@ -1877,7 +2013,7 @@ final class AntigravityAgentEngine: ObservableObject {
         \(workspace.rulesContent)
         Available custom skills in .agent/skills:
         \(skillList.isEmpty ? "(none)" : skillList)
-        Use list_dir/read_file/write_file/edit_file/search_files/extract_archive for Documents/Workspace, and run_command to execute inside Ubuntu.
+        Use list_dir/read_file/write_file/edit_file/search_files/extract_archive for Documents/Workspace, web_search/fetch_url for online docs & search, and run_command to execute inside Ubuntu.
         """
     }
 
@@ -1940,7 +2076,8 @@ final class AntigravityAgentEngine: ObservableObject {
         name: String,
         args: [String: Any],
         workspace: AntigravityWorkspace,
-        system: LinuxSystem
+        system: LinuxSystem,
+        onDiff: ((AGFileDiff) -> Void)? = nil
     ) async -> String {
         do {
             switch name {
@@ -1954,13 +2091,22 @@ final class AntigravityAgentEngine: ObservableObject {
             case "write_file":
                 let path = args["path"] as? String ?? ""
                 let content = args["content"] as? String ?? ""
+                let prev = (try? workspace.readFile(path)) ?? ""
                 try workspace.writeFile(path, content: content)
+                if let diff = Self.buildFileDiff(path: path, oldText: prev, newText: content) {
+                    onDiff?(diff)
+                }
                 return "Wrote \(path)"
             case "edit_file":
                 let path = args["path"] as? String ?? ""
                 let target = args["target"] as? String ?? ""
                 let replacement = args["replacement"] as? String ?? ""
+                let prev = (try? workspace.readFile(path)) ?? ""
                 try workspace.editFile(path, target: target, replacement: replacement)
+                let next = (try? workspace.readFile(path)) ?? ""
+                if let diff = Self.buildFileDiff(path: path, oldText: prev, newText: next) {
+                    onDiff?(diff)
+                }
                 return "Edited \(path)"
             case "search_files":
                 let query = args["query"] as? String ?? ""
@@ -1973,12 +2119,201 @@ final class AntigravityAgentEngine: ObservableObject {
             case "run_command":
                 let cmd = args["command"] as? String ?? ""
                 return await runInUbuntu(cmd, system: system)
+            case "web_search":
+                let query = args["query"] as? String ?? ""
+                return await performWebSearch(query: query)
+            case "fetch_url":
+                let url = args["url"] as? String ?? ""
+                return await performFetchURL(urlString: url)
             default:
                 return "Unknown tool: \(name)"
             }
         } catch {
             return "Tool error: \(error.localizedDescription)"
         }
+    }
+
+    private static func buildFileDiff(path: String, oldText: String, newText: String, maxLines: Int = 140) -> AGFileDiff? {
+        guard oldText != newText else { return nil }
+        let oldLines = oldText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let newLines = newText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let diff = newLines.difference(from: oldLines)
+
+        var removedIndices = Set<Int>()
+        var insertedIndices = Set<Int>()
+        for change in diff {
+            switch change {
+            case let .remove(offset, _, _):
+                removedIndices.insert(offset)
+            case let .insert(offset, _, _):
+                insertedIndices.insert(offset)
+            }
+        }
+
+        let addedCount = insertedIndices.count
+        let removedCount = removedIndices.count
+        guard addedCount > 0 || removedCount > 0 else { return nil }
+
+        var resultLines: [AGDiffLine] = []
+        var i = 0
+        var j = 0
+        var truncated = false
+        while i < oldLines.count || j < newLines.count {
+            if resultLines.count >= maxLines {
+                truncated = true
+                break
+            }
+            if i < oldLines.count && removedIndices.contains(i) {
+                resultLines.append(AGDiffLine(kind: "-", text: oldLines[i]))
+                i += 1
+            } else if j < newLines.count && insertedIndices.contains(j) {
+                resultLines.append(AGDiffLine(kind: "+", text: newLines[j]))
+                j += 1
+            } else if i < oldLines.count && j < newLines.count {
+                let nearChange = (max(0, i - 2)...min(oldLines.count - 1, i + 2)).contains { removedIndices.contains($0) }
+                    || (max(0, j - 2)...min(newLines.count - 1, j + 2)).contains { insertedIndices.contains($0) }
+                if nearChange {
+                    resultLines.append(AGDiffLine(kind: " ", text: newLines[j]))
+                }
+                i += 1
+                j += 1
+            } else if i < oldLines.count {
+                resultLines.append(AGDiffLine(kind: "-", text: oldLines[i]))
+                i += 1
+            } else if j < newLines.count {
+                resultLines.append(AGDiffLine(kind: "+", text: newLines[j]))
+                j += 1
+            }
+        }
+
+        return AGFileDiff(
+            path: path,
+            addedCount: addedCount,
+            removedCount: removedCount,
+            lines: resultLines,
+            truncated: truncated
+        )
+    }
+
+    private func performFetchURL(urlString: String) async -> String {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return "Invalid URL: \(urlString)"
+        }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status >= 200 && status < 400 else {
+                return "HTTP \(status) fetching \(trimmed)"
+            }
+            let raw = String(decoding: data.prefix(262_144), as: UTF8.self)
+            let stripped = Self.stripHTMLToPlainText(raw)
+            if stripped.count > 16_000 {
+                return String(stripped.prefix(16_000)) + "\n\n...[truncated]"
+            }
+            return stripped.isEmpty ? "(Empty page)" : stripped
+        } catch {
+            return "fetch_url error: \(error.localizedDescription)"
+        }
+    }
+
+    private func performWebSearch(query: String) async -> String {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://html.duckduckgo.com/html/?q=\(encoded)") else {
+            return "Invalid search query."
+        }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status >= 200 && status < 400 else {
+                return "Search HTTP \(status)"
+            }
+            let html = String(decoding: data, as: UTF8.self)
+            let results = Self.parseDuckDuckGoHTML(html, limit: 8)
+            if results.isEmpty {
+                return "No search results found for: \(trimmed)"
+            }
+            return results.enumerated().map { idx, item in
+                let snippetLine = item.snippet.isEmpty ? "" : "\n   \(item.snippet)"
+                return "\(idx + 1). **\(item.title)**\n   \(item.url)\(snippetLine)"
+            }.joined(separator: "\n\n")
+        } catch {
+            return "web_search error: \(error.localizedDescription)"
+        }
+    }
+
+    private static func stripHTMLToPlainText(_ html: String) -> String {
+        var text = html
+        let blockPatterns = [
+            "(?is)<script[^>]*>.*?</script>",
+            "(?is)<style[^>]*>.*?</style>",
+            "(?is)<noscript[^>]*>.*?</noscript>"
+        ]
+        for pattern in blockPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                text = regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+            }
+        }
+        if let tagRegex = try? NSRegularExpression(pattern: "(?is)<[^>]+>") {
+            text = tagRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        }
+        text = decodeHTMLEntities(text)
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func decodeHTMLEntities(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+    }
+
+    private static func parseDuckDuckGoHTML(_ html: String, limit: Int) -> [(title: String, url: String, snippet: String)] {
+        guard let linkRegex = try? NSRegularExpression(pattern: #"(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#),
+              let snippetRegex = try? NSRegularExpression(pattern: #"(?is)<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>"#) else {
+            return []
+        }
+        let nsHTML = html as NSString
+        let fullRange = NSRange(location: 0, length: nsHTML.length)
+        let linkMatches = linkRegex.matches(in: html, range: fullRange)
+        let snippetMatches = snippetRegex.matches(in: html, range: fullRange)
+
+        var items: [(title: String, url: String, snippet: String)] = []
+        for (idx, match) in linkMatches.prefix(limit).enumerated() {
+            guard match.numberOfRanges >= 3 else { continue }
+            var href = decodeHTMLEntities(nsHTML.substring(with: match.range(at: 1)))
+            if let comps = URLComponents(string: href.hasPrefix("//") ? "https:" + href : href),
+               let uddg = comps.queryItems?.first(where: { $0.name == "uddg" })?.value {
+                href = uddg
+            } else if href.hasPrefix("//") {
+                href = "https:" + href
+            }
+            let title = stripHTMLToPlainText(nsHTML.substring(with: match.range(at: 2)))
+            var snippet = ""
+            if idx < snippetMatches.count, snippetMatches[idx].numberOfRanges >= 2 {
+                snippet = stripHTMLToPlainText(nsHTML.substring(with: snippetMatches[idx].range(at: 1)))
+            }
+            if !title.isEmpty {
+                items.append((title: title, url: href, snippet: snippet))
+            }
+        }
+        return items
     }
 
     func runUbuntuShell(_ command: String, system: LinuxSystem, timeoutSeconds: Int = 180) async -> String {
@@ -3363,6 +3698,24 @@ final class AntigravityAgentEngine: ObservableObject {
                     "properties": ["command": ["type": "STRING"]],
                     "required": ["command"]
                 ]
+            ],
+            [
+                "name": "web_search",
+                "description": "Search the web for documentation, APIs, errors, or articles.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": ["query": ["type": "STRING"]],
+                    "required": ["query"]
+                ]
+            ],
+            [
+                "name": "fetch_url",
+                "description": "Fetch and extract readable text from an HTTP/HTTPS URL.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": ["url": ["type": "STRING"]],
+                    "required": ["url"]
+                ]
             ]
         ]
     }
@@ -3456,6 +3809,30 @@ final class AntigravityAgentEngine: ObservableObject {
                         "type": "object",
                         "properties": ["command": ["type": "string"]],
                         "required": ["command"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "web_search",
+                    "description": "Search the web for documentation, APIs, errors, or articles.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": ["query": ["type": "string"]],
+                        "required": ["query"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "fetch_url",
+                    "description": "Fetch and extract readable text from an HTTP/HTTPS URL.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": ["url": ["type": "string"]],
+                        "required": ["url"]
                     ]
                 ]
             ]

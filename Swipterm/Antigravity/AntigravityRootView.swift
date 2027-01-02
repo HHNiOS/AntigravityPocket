@@ -154,6 +154,7 @@ private struct AGAgentView: View {
     @State private var showWorkspacePicker = false
     @State private var showPhotoPicker = false
     @State private var showTheosSheet = false
+    @State private var showGitSheet = false
     @State private var pendingImages: [Data] = []
     @State private var showSkillBrowser = false
     @State private var didInitialSync = false
@@ -173,6 +174,17 @@ private struct AGAgentView: View {
         guard let q = activeSlashQuery else { return [] }
         if q.isEmpty { return workspace.skills }
         return workspace.skills.filter {
+            $0.name.localizedCaseInsensitiveContains(q) || $0.description.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    private var matchingSlashCommands: [AGSlashCommand] {
+        if showSkillBrowser {
+            return AGSlashCommand.defaults
+        }
+        guard let q = activeSlashQuery else { return [] }
+        if q.isEmpty { return AGSlashCommand.defaults }
+        return AGSlashCommand.defaults.filter {
             $0.name.localizedCaseInsensitiveContains(q) || $0.description.localizedCaseInsensitiveContains(q)
         }
     }
@@ -212,7 +224,7 @@ private struct AGAgentView: View {
                         .background(Color.red.opacity(0.12))
                     }
 
-                    if !matchingSkills.isEmpty {
+                    if !matchingSkills.isEmpty || !matchingSlashCommands.isEmpty {
                         skillSuggestionPanel
                     }
 
@@ -300,6 +312,20 @@ private struct AGAgentView: View {
                         }
                         Menu {
                             Button {
+                                showGitSheet = true
+                            } label: {
+                                Label("Git", systemImage: "arrow.triangle.branch")
+                            }
+                            if let currentID = agent.currentSessionID,
+                               let session = agent.sessions.first(where: { $0.id == currentID }),
+                               !session.messages.isEmpty {
+                                Button {
+                                    AGChatExportHelper.share(session: session, agent: agent)
+                                } label: {
+                                    Label(AGL10n.t("Export Markdown", "Xuất Markdown"), systemImage: "square.and.arrow.up")
+                                }
+                            }
+                            Button {
                                 showTheosSheet = true
                             } label: {
                                 Label(
@@ -353,6 +379,13 @@ private struct AGAgentView: View {
                     sessionManager: sessionManager,
                     selectedTab: $selectedTab,
                     isPresented: $showTheosSheet
+                )
+            }
+            .sheet(isPresented: $showGitSheet) {
+                AGGitSheet(
+                    agent: agent,
+                    system: system,
+                    isPresented: $showGitSheet
                 )
             }
             .sheet(isPresented: $showSessionsSheet) {
@@ -504,7 +537,7 @@ private struct AGAgentView: View {
     private var skillSuggestionPanel: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Skills")
+                Text(AGL10n.t("Commands & Skills", "Lệnh nhanh & Skills"))
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(.secondary)
                 Spacer()
@@ -542,9 +575,29 @@ private struct AGAgentView: View {
                         .buttonStyle(.plain)
                         Divider().opacity(0.2)
                     }
+                    ForEach(matchingSlashCommands) { cmd in
+                        Button {
+                            insertSlashCommand(cmd)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("/\(cmd.name)")
+                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(Color(red: 0.56, green: 0.82, blue: 1.0))
+                                Text(cmd.description)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                        }
+                        .buttonStyle(.plain)
+                        Divider().opacity(0.2)
+                    }
                 }
             }
-            .frame(maxHeight: 190)
+            .frame(maxHeight: 210)
         }
         .background(Color(red: 0.09, green: 0.09, blue: 0.12))
         .cornerRadius(12)
@@ -561,6 +614,17 @@ private struct AGAgentView: View {
             promptText += "\(prefix)/\(skill.name) "
         }
         showSkillBrowser = false
+    }
+
+    private func insertSlashCommand(_ cmd: AGSlashCommand) {
+        if let idx = promptText.lastIndex(of: "/"), !showSkillBrowser {
+            promptText = String(promptText[..<idx]) + cmd.template
+        } else {
+            let prefix = promptText.isEmpty || promptText.hasSuffix(" ") || promptText.hasSuffix("\n") ? "" : "\n"
+            promptText += prefix + cmd.template
+        }
+        showSkillBrowser = false
+        isPromptFocused = true
     }
 
     private var composerBar: some View {
@@ -691,6 +755,28 @@ private struct AGAgentView: View {
                     .padding(.horizontal, 9)
                     .frame(height: 28)
                     .background(Color.white.opacity(0.06))
+                    .cornerRadius(8)
+                }
+
+                if !agent.messages.isEmpty {
+                    let ratio = agent.contextUsageRatio
+                    let meterColor: Color = ratio > 0.85 ? .red : (ratio > 0.6 ? .orange : Color(white: 0.62))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(AntigravityAgentEngine.formattedTokenCount(agent.estimatedContextTokens))/\(AntigravityAgentEngine.formattedTokenCount(agent.contextWindowLimit))")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(meterColor)
+                            .lineLimit(1)
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.white.opacity(0.10))
+                                Capsule().fill(meterColor).frame(width: max(2, geo.size.width * CGFloat(ratio)))
+                            }
+                        }
+                        .frame(width: 48, height: 2.5)
+                    }
+                    .padding(.horizontal, 7)
+                    .frame(height: 28)
+                    .background(Color.white.opacity(0.04))
                     .cornerRadius(8)
                 }
 
@@ -1714,6 +1800,9 @@ private struct AGMessageRow: View, Equatable {
                         }
                     }
                 }
+                if let diffs = message.diffs, !diffs.isEmpty {
+                    AGDiffCardsView(diffs: diffs)
+                }
                 AGMarkdownView(markdown: message.text)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2265,49 +2354,93 @@ private struct AGSessionListSheet: View {
     @Binding var isPresented: Bool
     @State private var renamingSession: AGChatSession?
     @State private var renameDraft = ""
+    @State private var searchText = ""
+
+    private var filteredSessions: [AGChatSession] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return agent.sessions }
+        return agent.sessions.filter { session in
+            if session.title.localizedCaseInsensitiveContains(q) { return true }
+            return session.messages.contains { $0.text.localizedCaseInsensitiveContains(q) }
+        }
+    }
 
     var body: some View {
         NavigationStackCompat {
-            List {
-                if agent.sessions.isEmpty {
-                    Text("No saved conversations yet.")
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13))
                         .foregroundColor(.secondary)
-                } else {
-                    ForEach(agent.sessions) { session in
+                    TextField(AGL10n.t("Search chats or messages...", "Tìm đoạn chat hoặc nội dung..."), text: $searchText)
+                        .font(.system(size: 14))
+                        .autocorrectionDisabled()
+                    if !searchText.isEmpty {
                         Button {
-                            agent.selectSession(session.id)
-                            isPresented = false
+                            searchText = ""
                         } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(session.title)
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundColor(.white)
-                                        .lineLimit(1)
-                                    Text("\(session.messages.count) msgs • \(session.model)")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                if session.id == agent.currentSessionID {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundColor(.white)
-                                }
-                            }
-                        }
-                        .contextMenu {
-                            Button("Rename") {
-                                renameDraft = session.title
-                                renamingSession = session
-                            }
-                            Button("Delete", role: .destructive) {
-                                agent.deleteSession(session.id)
-                            }
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundColor(.secondary)
                         }
                     }
-                    .onDelete { offsets in
-                        for idx in offsets {
-                            agent.deleteSession(agent.sessions[idx].id)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(white: 0.10))
+                .cornerRadius(10)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+
+                List {
+                    if filteredSessions.isEmpty {
+                        Text(searchText.isEmpty
+                             ? AGL10n.t("No saved conversations yet.", "Chưa có đoạn chat nào.")
+                             : AGL10n.t("No matching conversations.", "Không tìm thấy đoạn chat phù hợp."))
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(filteredSessions) { session in
+                            Button {
+                                agent.selectSession(session.id)
+                                isPresented = false
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(session.title)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundColor(.white)
+                                            .lineLimit(1)
+                                        Text("\(session.messages.count) msgs • \(session.model)")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    if session.id == agent.currentSessionID {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(.white)
+                                    }
+                                }
+                            }
+                            .contextMenu {
+                                Button {
+                                    AGChatExportHelper.share(session: session, agent: agent)
+                                } label: {
+                                    Label(AGL10n.t("Export Markdown", "Xuất Markdown"), systemImage: "square.and.arrow.up")
+                                }
+                                Button("Rename") {
+                                    renameDraft = session.title
+                                    renamingSession = session
+                                }
+                                Button("Delete", role: .destructive) {
+                                    agent.deleteSession(session.id)
+                                }
+                            }
+                        }
+                        .onDelete { offsets in
+                            let toDelete = offsets.map { filteredSessions[$0].id }
+                            for id in toDelete {
+                                agent.deleteSession(id)
+                            }
                         }
                     }
                 }
@@ -3628,5 +3761,412 @@ private struct AGPhotoPickerSheet: UIViewControllerRepresentable {
             }
             return resized.jpegData(compressionQuality: 0.8)
         }
+    }
+}
+
+// MARK: - Slash Command Templates
+
+private struct AGSlashCommand: Identifiable {
+    let id: String
+    let name: String
+    let description: String
+    let template: String
+
+    static let defaults: [AGSlashCommand] = [
+        AGSlashCommand(
+            id: "fix",
+            name: "fix",
+            description: AGL10n.t("Diagnose and fix bug/error", "Tìm và sửa lỗi trong code"),
+            template: "Fix the bug or error below and explain the root cause:\n"
+        ),
+        AGSlashCommand(
+            id: "review",
+            name: "review",
+            description: AGL10n.t("Review code quality & edge cases", "Review code, lỗi tiềm ẩn & hiệu năng"),
+            template: "Review this code for bugs, edge cases, performance, and readability:\n"
+        ),
+        AGSlashCommand(
+            id: "explain",
+            name: "explain",
+            description: AGL10n.t("Explain how code works", "Giải thích chi tiết cách hoạt động"),
+            template: "Explain how this works step by step:\n"
+        ),
+        AGSlashCommand(
+            id: "refactor",
+            name: "refactor",
+            description: AGL10n.t("Clean up and modularize code", "Tối ưu & refactor code gọn gàng hơn"),
+            template: "Refactor this code to be cleaner, safer, and more modular:\n"
+        ),
+        AGSlashCommand(
+            id: "test",
+            name: "test",
+            description: AGL10n.t("Generate unit tests", "Viết unit test cho code"),
+            template: "Write unit tests covering normal and edge cases for:\n"
+        ),
+        AGSlashCommand(
+            id: "theos",
+            name: "theos",
+            description: AGL10n.t("Build & fix PocketTheos project", "Build & sửa lỗi project PocketTheos"),
+            template: "Build this PocketTheos project and fix any compile errors:\n"
+        )
+    ]
+}
+
+// MARK: - Chat Markdown Export Helper
+
+private enum AGChatExportHelper {
+    @MainActor
+    static func share(session: AGChatSession, agent: AntigravityAgentEngine) {
+        let md = agent.exportMarkdown(for: session)
+        let safeTitle = session.title
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileName = (safeTitle.isEmpty ? "chat-export" : safeTitle) + ".md"
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        do {
+            try md.write(to: tempURL, atomically: true, encoding: .utf8)
+            Task { @MainActor in
+                try? await HostModalPresenter.share([.file(tempURL)])
+            }
+        } catch {
+            agent.errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Visual Diff Viewer
+
+private struct AGDiffCardsView: View {
+    let diffs: [AGFileDiff]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(diffs) { diff in
+                AGDiffCardView(diff: diff, initiallyExpanded: diffs.count == 1 && diff.lines.count <= 24)
+            }
+        }
+    }
+}
+
+private struct AGDiffCardView: View {
+    let diff: AGFileDiff
+    @State private var isExpanded: Bool
+
+    init(diff: AGFileDiff, initiallyExpanded: Bool) {
+        self.diff = diff
+        self._isExpanded = State(initialValue: initiallyExpanded)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "doc.badge.gearshape")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(white: 0.72))
+                    Text((diff.path as NSString).lastPathComponent)
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Text("+\(diff.addedCount)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.green)
+                    Text("-\(diff.removedCount)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.red)
+                    Spacer()
+                    Button {
+                        let raw = diff.lines.map { "\($0.kind)\($0.text)" }.joined(separator: "\n")
+                        UIPasteboard.general.string = raw
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(white: 0.65))
+                    }
+                    .buttonStyle(.plain)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(Color(white: 0.55))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.05))
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(diff.lines) { line in
+                            let bg: Color = {
+                                if line.kind == "+" { return Color.green.opacity(0.14) }
+                                if line.kind == "-" { return Color.red.opacity(0.14) }
+                                return Color.clear
+                            }()
+                            let fg: Color = {
+                                if line.kind == "+" { return Color(red: 0.68, green: 0.96, blue: 0.74) }
+                                if line.kind == "-" { return Color(red: 0.98, green: 0.68, blue: 0.68) }
+                                return Color(white: 0.75)
+                            }()
+                            HStack(spacing: 6) {
+                                Text(line.kind)
+                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(fg)
+                                    .frame(width: 12, alignment: .center)
+                                Text(line.text.isEmpty ? " " : line.text)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundColor(fg)
+                                    .textSelection(.enabled)
+                                Spacer(minLength: 8)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 1.5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(bg)
+                        }
+                        if diff.truncated {
+                            Text("...diff truncated...")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .background(Color(red: 0.06, green: 0.06, blue: 0.08))
+        .cornerRadius(10)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.09), lineWidth: 1))
+    }
+}
+
+// MARK: - Git Sheet (Ubuntu Repo Manager)
+
+private struct AGGitSheet: View {
+    @ObservedObject var agent: AntigravityAgentEngine
+    let system: LinuxSystem
+    @Binding var isPresented: Bool
+
+    @State private var repoPath = ""
+    @State private var discoveredRepos: [String] = []
+    @State private var branchName = "—"
+    @State private var statusText = ""
+    @State private var diffText = ""
+    @State private var commitMessage = ""
+    @State private var outputLog = ""
+    @State private var isLoading = false
+
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    var body: some View {
+        NavigationStackCompat {
+            List {
+                Section(AGL10n.t("Repository (Ubuntu)", "Kho Git (Ubuntu)")) {
+                    HStack(spacing: 8) {
+                        TextField("/root/project", text: $repoPath)
+                            .font(.system(size: 13, design: .monospaced))
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        Button {
+                            Task { await refreshGit() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .disabled(isLoading || repoPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if !discoveredRepos.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(discoveredRepos, id: \.self) { repo in
+                                    Button {
+                                        repoPath = repo
+                                        Task { await refreshGit() }
+                                    } label: {
+                                        Text((repo as NSString).lastPathComponent)
+                                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                            .foregroundColor(repoPath == repo ? .black : .white)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(repoPath == repo ? Color.white : Color.white.opacity(0.08))
+                                            .cornerRadius(6)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    HStack {
+                        Label(AGL10n.t("Branch", "Nhánh"), systemImage: "arrow.triangle.branch")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Text(branchName)
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.white)
+                    }
+                }
+
+                Section(AGL10n.t("Status", "Trạng thái")) {
+                    if isLoading {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text(AGL10n.t("Running git...", "Đang chạy git..."))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    } else if statusText.isEmpty {
+                        Text(AGL10n.t("Working tree clean or not loaded.", "Không có thay đổi hoặc chưa tải."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text(statusText)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button(AGL10n.t("Stage All", "Stage tất cả")) {
+                            Task { await runGitAction("git add -A") }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isLoading || repoPath.isEmpty)
+
+                        Button(AGL10n.t("Pull", "Pull")) {
+                            Task { await runGitAction("git pull") }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isLoading || repoPath.isEmpty)
+
+                        Button(AGL10n.t("Push", "Push")) {
+                            Task { await runGitAction("git push") }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isLoading || repoPath.isEmpty)
+                    }
+                }
+
+                Section(AGL10n.t("Commit", "Commit")) {
+                    TextField(AGL10n.t("Commit message...", "Nội dung commit..."), text: $commitMessage)
+                        .font(.system(size: 13.5))
+                    Button(AGL10n.t("Commit Staged", "Commit")) {
+                        let msg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !msg.isEmpty else { return }
+                        Task {
+                            await runGitAction("git commit -m \(Self.shellQuote(msg))")
+                            commitMessage = ""
+                        }
+                    }
+                    .disabled(isLoading || repoPath.isEmpty || commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if !diffText.isEmpty {
+                    Section(AGL10n.t("Diff", "Diff")) {
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            Text(diffText)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+
+                if !outputLog.isEmpty {
+                    Section(AGL10n.t("Output", "Kết quả")) {
+                        Text(outputLog)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .navigationTitle("Git")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AGL10n.t("Close", "Đóng")) { isPresented = false }
+                }
+            }
+            .task {
+                await discoverRepos()
+            }
+        }
+    }
+
+    private func discoverRepos() async {
+        guard system.state == .running else {
+            outputLog = AGL10n.t("Ubuntu VM is not running yet.", "Ubuntu VM chưa chạy.")
+            return
+        }
+        isLoading = true
+        let cmd = "find \"$HOME\" /mnt -maxdepth 3 -name .git -type d 2>/dev/null | sed 's|/\\.git$||' | head -n 12"
+        let out = await agent.runUbuntuShell(cmd, system: system, timeoutSeconds: 15)
+        let repos = out
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("[") }
+        discoveredRepos = repos
+        if repoPath.isEmpty, let first = repos.first {
+            repoPath = first
+            await refreshGit()
+        } else {
+            isLoading = false
+        }
+    }
+
+    private func refreshGit() async {
+        let path = repoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return }
+        isLoading = true
+        let q = Self.shellQuote(path)
+        let cmd = """
+        cd \(q) 2>/dev/null || { echo "__ERR__Invalid path"; exit 0; }
+        echo "__BRANCH__$(git branch --show-current 2>/dev/null)"
+        echo "__STATUS__"
+        git status --short 2>&1
+        echo "__DIFF__"
+        git diff --stat 2>/dev/null
+        git diff 2>/dev/null | head -n 120
+        """
+        let out = await agent.runUbuntuShell(cmd, system: system, timeoutSeconds: 20)
+        if out.contains("__ERR__") {
+            outputLog = out
+            isLoading = false
+            return
+        }
+        let partsStatus = out.components(separatedBy: "__STATUS__\n")
+        if let header = partsStatus.first {
+            let branchLine = header.components(separatedBy: .newlines).first(where: { $0.hasPrefix("__BRANCH__") }) ?? ""
+            branchName = branchLine.replacingOccurrences(of: "__BRANCH__", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if branchName.isEmpty { branchName = "HEAD" }
+        }
+        if partsStatus.count > 1 {
+            let rest = partsStatus[1].components(separatedBy: "__DIFF__\n")
+            statusText = rest[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            if rest.count > 1 {
+                diffText = rest[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                diffText = ""
+            }
+        }
+        isLoading = false
+    }
+
+    private func runGitAction(_ gitCmd: String) async {
+        let path = repoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return }
+        isLoading = true
+        let cmd = "cd \(Self.shellQuote(path)) && \(gitCmd) 2>&1"
+        outputLog = await agent.runUbuntuShell(cmd, system: system, timeoutSeconds: 45)
+        await refreshGit()
     }
 }
