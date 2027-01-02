@@ -116,13 +116,10 @@ struct AGChatSession: Identifiable, Codable, Equatable {
     var title: String
     var createdAt: Date
     var updatedAt: Date
-    var pinnedAt: Date? = nil
     var model: String
     var provider: AGAIProvider?
     var messages: [AGChatMessage]
     var historyData: Data
-
-    var isPinned: Bool { pinnedAt != nil }
 }
 
 @MainActor
@@ -994,20 +991,18 @@ final class AntigravityAgentEngine: ObservableObject {
     // MARK: - Session Management
 
     func newChat() {
-        persistCurrentSession(touchUpdatedAt: false)
-        let now = Date()
+        persistCurrentSession()
         let session = AGChatSession(
             id: UUID(),
             title: "New Chat",
-            createdAt: now,
-            updatedAt: now,
+            createdAt: Date(),
+            updatedAt: Date(),
             model: selectedModel,
             provider: selectedProvider,
             messages: [],
             historyData: Data("[]".utf8)
         )
-        sessions.append(session)
-        sortSessions()
+        sessions.insert(session, at: 0)
         currentSessionID = session.id
         messages = []
         historyContents = []
@@ -1017,7 +1012,7 @@ final class AntigravityAgentEngine: ObservableObject {
 
     func selectSession(_ id: UUID) {
         guard id != currentSessionID else { return }
-        persistCurrentSession(touchUpdatedAt: false)
+        persistCurrentSession()
         guard let session = sessions.first(where: { $0.id == id }) else { return }
         currentSessionID = session.id
         messages = session.messages
@@ -1033,13 +1028,6 @@ final class AntigravityAgentEngine: ObservableObject {
         } else {
             historyContents = []
         }
-    }
-
-    func togglePinSession(_ id: UUID) {
-        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
-        sessions[idx].pinnedAt = sessions[idx].pinnedAt == nil ? Date() : nil
-        sortSessions()
-        saveSessionsToDisk()
     }
 
     func deleteSession(_ id: UUID) {
@@ -1207,7 +1195,10 @@ final class AntigravityAgentEngine: ObservableObject {
     \\( -path './.antigravity' -o -path './.local' -o -path './.cache' -o -path './.npm' -o -path './.config' -o -path './.opencode' -o -path './.ssh' -o -path './.gnupg' -o -path './theos' -o -path '*/.git' -o -path '*/node_modules' -o -path '*/.theos' -o -path '*/.build' -o -path '*/packages' \\) -prune -o -type f -size -5120k ! -name '*.deb' ! -name '*.ipa' ! -name '*.zip' ! -name '*.tar*' -print
     """
 
+    private static let maxToolIterations = 200
+
     private func captureUbuntuCheckpoint(_ checkpointID: UUID, system: LinuxSystem) async {
+        guard system.state == .running else { return }
         let cpDir = "/var/tmp/ag_checkpoints/\(checkpointID.uuidString)"
         let script = """
         CP_DIR=\(Self.shellQuote(cpDir))
@@ -1327,17 +1318,16 @@ final class AntigravityAgentEngine: ObservableObject {
         }
     }
 
-    private func persistCurrentSession(touchUpdatedAt: Bool = true) {
+    private func persistCurrentSession() {
         guard let id = currentSessionID else { return }
-        persistSession(id, touchUpdatedAt: touchUpdatedAt)
+        persistSession(id)
     }
 
     private func persistSession(
         _ sessionID: UUID,
         history: [[String: Any]]? = nil,
         model: String? = nil,
-        provider: AGAIProvider? = nil,
-        touchUpdatedAt: Bool = true
+        provider: AGAIProvider? = nil
     ) {
         guard let idx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
         if sessionID == currentSessionID {
@@ -1365,26 +1355,9 @@ final class AntigravityAgentEngine: ObservableObject {
                 sessions[idx].provider = provider
             }
         }
-        if touchUpdatedAt {
-            sessions[idx].updatedAt = Date()
-        }
+        sessions[idx].updatedAt = Date()
+        sessions.sort { $0.updatedAt > $1.updatedAt }
         saveSessionsToDisk()
-    }
-
-    private func sortSessions() {
-        sessions.sort { lhs, rhs in
-            switch (lhs.pinnedAt, rhs.pinnedAt) {
-            case let (lPin?, rPin?):
-                if lPin != rPin { return lPin < rPin }
-                return lhs.createdAt > rhs.createdAt
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            case (nil, nil):
-                return lhs.createdAt > rhs.createdAt
-            }
-        }
     }
 
     private func sessionMessages(for sessionID: UUID) -> [AGChatMessage] {
@@ -1497,8 +1470,7 @@ final class AntigravityAgentEngine: ObservableObject {
               !decoded.isEmpty else {
             return
         }
-        sessions = decoded
-        sortSessions()
+        sessions = decoded.sorted { $0.updatedAt > $1.updatedAt }
         if let first = sessions.first {
             currentSessionID = first.id
             messages = first.messages
@@ -1567,19 +1539,6 @@ final class AntigravityAgentEngine: ObservableObject {
         activeToolNamesBySession.removeValue(forKey: targetSessionID)
 
         let checkpointID = UUID()
-        let rootURL = workspace.rootURL
-        await Task.detached(priority: .userInitiated) {
-            AGWorkspaceCheckpointManager.captureWorkspace(rootURL: rootURL, checkpointID: checkpointID)
-        }.value
-        if system.state == .running {
-            await captureUbuntuCheckpoint(checkpointID, system: system)
-        }
-
-        guard thinkingSessionIDs.contains(targetSessionID),
-              sessions.contains(where: { $0.id == targetSessionID }) else {
-            return
-        }
-
         let priorMessages = sessionMessages(for: targetSessionID)
         appendMessage(AGChatMessage(
             role: "user",
@@ -1592,12 +1551,6 @@ final class AntigravityAgentEngine: ObservableObject {
 
         var sessionHistory = sessionHistoryContents(for: targetSessionID)
         let savedHistoryCount = sessionHistory.count
-        let enrichedPrompt = await buildEnrichedPrompt(displayPrompt, attachedFiles: attachedFiles, workspace: workspace, system: system)
-
-        guard thinkingSessionIDs.contains(targetSessionID),
-              sessions.contains(where: { $0.id == targetSessionID }) else {
-            return
-        }
 
         let task = Task { @MainActor in
             var activeTools: [String] = []
@@ -1622,6 +1575,26 @@ final class AntigravityAgentEngine: ObservableObject {
                 if completedSuccessfully {
                     postCompletionNotification(reply: finalReplyForNotification ?? "")
                 }
+            }
+
+            let rootURL = workspace.rootURL
+            async let workspaceCheckpoint: Void = Task.detached(priority: .userInitiated) {
+                AGWorkspaceCheckpointManager.captureWorkspace(rootURL: rootURL, checkpointID: checkpointID)
+            }.value
+            async let ubuntuCheckpoint: Void = captureUbuntuCheckpoint(checkpointID, system: system)
+            async let enrichedPromptTask = buildEnrichedPrompt(
+                displayPrompt,
+                attachedFiles: attachedFiles,
+                workspace: workspace,
+                system: system
+            )
+            _ = await (workspaceCheckpoint, ubuntuCheckpoint)
+            let enrichedPrompt = await enrichedPromptTask
+
+            if Task.isCancelled { return }
+            guard thinkingSessionIDs.contains(targetSessionID),
+                  sessions.contains(where: { $0.id == targetSessionID }) else {
+                return
             }
 
             if runProvider == .antigravityCLI {
@@ -1694,7 +1667,7 @@ final class AntigravityAgentEngine: ObservableObject {
                 let streamID = placeholder.id
                 appendMessage(placeholder, to: targetSessionID)
 
-                let maxToolIterations = 25
+                let maxToolIterations = Self.maxToolIterations
                 for _ in 0..<maxToolIterations {
                     if Task.isCancelled {
                         removeEmptyMessage(id: streamID, in: targetSessionID)
@@ -1806,7 +1779,7 @@ final class AntigravityAgentEngine: ObservableObject {
                 let streamID = placeholder.id
                 appendMessage(placeholder, to: targetSessionID)
 
-                let maxToolIterations = 25
+                let maxToolIterations = Self.maxToolIterations
                 for _ in 0..<maxToolIterations {
                     if Task.isCancelled {
                         removeEmptyMessage(id: streamID, in: targetSessionID)

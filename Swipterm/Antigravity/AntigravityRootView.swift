@@ -466,47 +466,39 @@ private struct AGAgentView: View {
                 .padding(.vertical, 12)
             }
             .modifier(ScrollDismissesKeyboardCompatModifier())
-            .modifier(ScrollAnchorBottomCompatModifier())
             .onTapGesture {
                 isPromptFocused = false
                 showSkillBrowser = false
             }
             .onAppear {
-                if #available(iOS 17.0, *) {
-                    // defaultScrollAnchor(.bottom) handles initial bottom anchoring without offset glitches.
-                } else {
-                    DispatchQueue.main.async {
-                        if agent.isThinking {
-                            proxy.scrollTo("thinking-indicator", anchor: .bottom)
-                        } else if let lastID = agent.messages.last?.id {
-                            proxy.scrollTo(lastID, anchor: .bottom)
-                        }
-                    }
+                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                }
+            }
+            .onChangeCompat(of: agent.currentSessionID) { _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
             .onChangeCompat(of: agent.messages.count) { _ in
                 withAnimation(.easeOut(duration: 0.2)) {
-                    if agent.isThinking {
-                        proxy.scrollTo("thinking-indicator", anchor: .bottom)
-                    } else if let lastID = agent.messages.last?.id {
-                        proxy.scrollTo(lastID, anchor: .bottom)
-                    }
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
             .onChangeCompat(of: agent.messages.last?.text) { _ in
                 if agent.isThinking {
-                    proxy.scrollTo("thinking-indicator", anchor: .bottom)
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
             .onChangeCompat(of: agent.isThinking) { thinking in
                 if thinking {
                     withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo("thinking-indicator", anchor: .bottom)
+                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
                 }
             }
         }
-        .id(agent.currentSessionID)
     }
 
     private var skillSuggestionPanel: some View {
@@ -2041,57 +2033,22 @@ private struct AGSessionListSheet: View {
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        if session.isPinned {
-                                            Image(systemName: "pin.fill")
-                                                .font(.caption)
-                                                .foregroundColor(.orange)
-                                        }
-                                        Text(session.title)
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundColor(.white)
-                                            .lineLimit(1)
-                                    }
+                                    Text(session.title)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
                                     Text("\(session.messages.count) msgs • \(session.model)")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
                                 }
                                 Spacer()
-                                if agent.thinkingSessionIDs.contains(session.id) {
-                                    ProgressView()
-                                        .scaleEffect(0.75)
-                                        .tint(.white)
-                                }
                                 if session.id == agent.currentSessionID {
                                     Image(systemName: "checkmark.circle.fill")
                                         .foregroundColor(.white)
                                 }
                             }
                         }
-                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                            Button {
-                                agent.togglePinSession(session.id)
-                            } label: {
-                                Label(
-                                    session.isPinned
-                                        ? AGL10n.t("Unpin", "Bỏ ghim")
-                                        : AGL10n.t("Pin", "Ghim"),
-                                    systemImage: session.isPinned ? "pin.slash.fill" : "pin.fill"
-                                )
-                            }
-                            .tint(.orange)
-                        }
                         .contextMenu {
-                            Button {
-                                agent.togglePinSession(session.id)
-                            } label: {
-                                Label(
-                                    session.isPinned
-                                        ? AGL10n.t("Unpin", "Bỏ ghim")
-                                        : AGL10n.t("Pin", "Ghim"),
-                                    systemImage: session.isPinned ? "pin.slash" : "pin"
-                                )
-                            }
                             Button("Rename") {
                                 renameDraft = session.title
                                 renamingSession = session
@@ -3347,16 +3304,6 @@ private struct ScrollDismissesKeyboardCompatModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 16.0, *) {
             content.scrollDismissesKeyboard(.interactively)
-        } else {
-            content
-        }
-    }
-}
-
-private struct ScrollAnchorBottomCompatModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 17.0, *) {
-            content.defaultScrollAnchor(.bottom)
         } else {
             content
         }
