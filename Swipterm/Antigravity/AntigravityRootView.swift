@@ -1753,13 +1753,25 @@ private struct AGMessageRow: View, Equatable {
 private enum AGMarkdownBlock: Identifiable {
     case text(id: Int, content: String)
     case code(id: Int, language: String, code: String)
+    case table(id: Int, headers: [String], alignments: [HorizontalAlignment], rows: [[String]])
 
     var id: Int {
         switch self {
         case let .text(id, _): return id
         case let .code(id, _, _): return id
+        case let .table(id, _, _, _): return id
         }
     }
+}
+
+private func agInlineMarkdownText(_ input: String) -> Text {
+    let options = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    if let attr = try? AttributedString(markdown: input, options: options) {
+        return Text(attr)
+    }
+    return Text(input)
 }
 
 private struct AGMarkdownView: View {
@@ -1767,19 +1779,67 @@ private struct AGMarkdownView: View {
 
     private var blocks: [AGMarkdownBlock] {
         var result: [AGMarkdownBlock] = []
-        let lines = markdown.components(separatedBy: "\n")
+        let normalized = markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
         var textLines: [String] = []
         var codeLines: [String] = []
         var inCode = false
         var codeLang = ""
         var nextID = 0
 
-        func flushText() {
-            let joined = textLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        func flushPlainText(_ linesToFlush: inout [String]) {
+            let joined = linesToFlush.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty {
                 result.append(.text(id: nextID, content: joined))
                 nextID += 1
             }
+            linesToFlush.removeAll()
+        }
+
+        func flushText() {
+            guard !textLines.isEmpty else { return }
+            var plainBuffer: [String] = []
+            var i = 0
+            while i < textLines.count {
+                if i + 1 < textLines.count,
+                   let (headers, alignments) = Self.parseTableHeader(textLines[i], separator: textLines[i + 1]) {
+                    flushPlainText(&plainBuffer)
+                    var rows: [[String]] = []
+                    var j = i + 2
+                    while j < textLines.count {
+                        let rowLine = textLines[j]
+                        let trimmedRow = rowLine.trimmingCharacters(in: .whitespaces)
+                        if trimmedRow.isEmpty || !Self.hasUnescapedPipe(rowLine) {
+                            break
+                        }
+                        if !trimmedRow.hasPrefix("|") && (
+                            trimmedRow.hasPrefix("#") ||
+                            trimmedRow.hasPrefix("> ") ||
+                            trimmedRow.hasPrefix("- ") ||
+                            trimmedRow.hasPrefix("* ")
+                        ) {
+                            break
+                        }
+                        var cells = Self.splitTableRow(rowLine)
+                        if cells.count < headers.count {
+                            cells.append(contentsOf: repeatElement("", count: headers.count - cells.count))
+                        } else if cells.count > headers.count {
+                            cells = Array(cells.prefix(headers.count))
+                        }
+                        rows.append(cells)
+                        j += 1
+                    }
+                    result.append(.table(id: nextID, headers: headers, alignments: alignments, rows: rows))
+                    nextID += 1
+                    i = j
+                } else {
+                    plainBuffer.append(textLines[i])
+                    i += 1
+                }
+            }
+            flushPlainText(&plainBuffer)
             textLines.removeAll()
         }
 
@@ -1816,6 +1876,89 @@ private struct AGMarkdownView: View {
         return result
     }
 
+    private static func hasUnescapedPipe(_ line: String) -> Bool {
+        var escaped = false
+        for ch in line {
+            if escaped {
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "|" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func splitTableRow(_ line: String) -> [String] {
+        var s = line.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("|") {
+            s.removeFirst()
+        }
+        if s.hasSuffix("|") && !s.hasSuffix("\\|") {
+            s.removeLast()
+        }
+        var cells: [String] = []
+        var current = ""
+        var escaped = false
+        for ch in s {
+            if escaped {
+                if ch == "|" {
+                    current.append("|")
+                } else {
+                    current.append("\\")
+                    current.append(ch)
+                }
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "|" {
+                cells.append(normalizeCellBreaks(current.trimmingCharacters(in: .whitespaces)))
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        if escaped {
+            current.append("\\")
+        }
+        cells.append(normalizeCellBreaks(current.trimmingCharacters(in: .whitespaces)))
+        return cells
+    }
+
+    private static func normalizeCellBreaks(_ cell: String) -> String {
+        cell
+            .replacingOccurrences(of: "<br/>", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "<br />", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "<br>", with: "\n", options: .caseInsensitive)
+    }
+
+    private static func parseTableHeader(_ headerLine: String, separator separatorLine: String) -> ([String], [HorizontalAlignment])? {
+        guard hasUnescapedPipe(headerLine), hasUnescapedPipe(separatorLine) else {
+            return nil
+        }
+        let headers = splitTableRow(headerLine)
+        let sepCells = splitTableRow(separatorLine)
+        guard !headers.isEmpty, headers.count == sepCells.count else {
+            return nil
+        }
+        var alignments: [HorizontalAlignment] = []
+        alignments.reserveCapacity(sepCells.count)
+        for cell in sepCells {
+            guard cell.range(of: "^:?-{1,}:?$", options: .regularExpression) != nil else {
+                return nil
+            }
+            if cell.hasPrefix(":") && cell.hasSuffix(":") {
+                alignments.append(.center)
+            } else if cell.hasSuffix(":") {
+                alignments.append(.trailing)
+            } else {
+                alignments.append(.leading)
+            }
+        }
+        return (headers, alignments)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(blocks) { block in
@@ -1824,6 +1967,8 @@ private struct AGMarkdownView: View {
                     AGRichTextBlock(text: content)
                 case let .code(_, language, code):
                     AGCodeBlockView(language: language, code: code)
+                case let .table(_, headers, alignments, rows):
+                    AGMarkdownTableView(headers: headers, alignments: alignments, rows: rows)
                 }
             }
         }
@@ -1926,13 +2071,115 @@ private struct AGRichTextBlock: View {
     }
 
     private func inlineMarkdown(_ input: String) -> Text {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        if let attr = try? AttributedString(markdown: input, options: options) {
-            return Text(attr)
+        agInlineMarkdownText(input)
+    }
+}
+
+private struct AGMarkdownTableView: View {
+    let headers: [String]
+    let alignments: [HorizontalAlignment]
+    let rows: [[String]]
+
+    @AppStorage("ag_chat_font_size") private var chatFontSize: Double = 14.5
+
+    private var bodyFontSize: CGFloat {
+        CGFloat(max(12.0, chatFontSize - 1.0))
+    }
+
+    private var columnWidths: [CGFloat] {
+        let charWidth = max(7.6, bodyFontSize * 0.58)
+        return (0..<headers.count).map { col in
+            var maxLen = Self.visibleLineLength(headers[col])
+            for row in rows where col < row.count {
+                maxLen = max(maxLen, Self.visibleLineLength(row[col]))
+            }
+            let estimated = CGFloat(maxLen) * charWidth + 24
+            return min(240, max(44, estimated))
         }
-        return Text(input)
+    }
+
+    private static func visibleLineLength(_ raw: String) -> Int {
+        let stripped = raw
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "~~", with: "")
+            .replacingOccurrences(of: "`", with: "")
+        return stripped
+            .components(separatedBy: "\n")
+            .map(\.count)
+            .max() ?? 0
+    }
+
+    var body: some View {
+        let widths = columnWidths
+        ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                tableRow(cells: headers, widths: widths, isHeader: true, rowIndex: -1)
+                Rectangle()
+                    .fill(Color.white.opacity(0.16))
+                    .frame(height: 1)
+
+                ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                    tableRow(cells: row, widths: widths, isHeader: false, rowIndex: rowIndex)
+                    if rowIndex < rows.count - 1 {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.08))
+                            .frame(height: 1)
+                    }
+                }
+            }
+            .textSelection(.enabled)
+        }
+        .background(Color(red: 0.07, green: 0.07, blue: 0.09))
+        .cornerRadius(10)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.10), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func tableRow(cells: [String], widths: [CGFloat], isHeader: Bool, rowIndex: Int) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            ForEach(0..<headers.count, id: \.self) { col in
+                let cellText = col < cells.count ? cells[col] : ""
+                let colAlignment = col < alignments.count ? alignments[col] : .leading
+                agInlineMarkdownText(cellText)
+                    .font(.system(size: bodyFontSize, weight: isHeader ? .semibold : .regular))
+                    .lineSpacing(2.5)
+                    .foregroundColor(isHeader ? .white : Color(white: 0.90))
+                    .multilineTextAlignment(textAlignment(for: colAlignment))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(width: widths[col], alignment: frameAlignment(for: colAlignment))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if col < headers.count - 1 {
+                    Rectangle()
+                        .fill(Color.white.opacity(isHeader ? 0.14 : 0.08))
+                        .frame(width: 1)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            isHeader
+                ? Color.white.opacity(0.08)
+                : (rowIndex % 2 == 1 ? Color.white.opacity(0.03) : Color.clear)
+        )
+    }
+
+    private func textAlignment(for alignment: HorizontalAlignment) -> TextAlignment {
+        switch alignment {
+        case .center: return .center
+        case .trailing: return .trailing
+        default: return .leading
+        }
+    }
+
+    private func frameAlignment(for alignment: HorizontalAlignment) -> Alignment {
+        switch alignment {
+        case .center: return .top
+        case .trailing: return .topTrailing
+        default: return .topLeading
+        }
     }
 }
 
